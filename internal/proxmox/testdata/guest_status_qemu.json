@@ -1,0 +1,28 @@
+{
+  "data": {
+    "vmid": 100,
+    "name": "ubuntu-app",
+    "status": "running",
+    "qmpstatus": "running",
+    "cpu": 0.0842,
+    "cpus": 4,
+    "mem": 3221225472,
+    "maxmem": 4294967296,
+    "disk": 12884901888,
+    "maxdisk": 34359738368,
+    "uptime": 86400,
+    "pid": 41235,
+    "agent": 1,
+    "tags": "prod;web",
+    "netin": 104857600,
+    "netout": 52428800,
+    "diskread": 209715200,
+    "diskwrite": 104857600,
+    "balloon": 4294967296,
+    "running-machine": "pc-q35-9.0",
+    "running-qemu": "9.0.2",
+    "ha": {
+      "managed": 0
+    }
+  }
+}

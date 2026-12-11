@@ -1,0 +1,26 @@
+{
+  "data": {
+    "vmid": 200,
+    "name": "pihole",
+    "type": "lxc",
+    "status": "running",
+    "cpu": 0.015,
+    "cpus": 2,
+    "mem": 268435456,
+    "maxmem": 536870912,
+    "swap": 0,
+    "maxswap": 536870912,
+    "disk": 1610612736,
+    "maxdisk": 8589934592,
+    "uptime": 172800,
+    "pid": 51890,
+    "tags": "dns;infra",
+    "netin": 41943040,
+    "netout": 20971520,
+    "diskread": 10485760,
+    "diskwrite": 5242880,
+    "ha": {
+      "managed": 0
+    }
+  }
+}
