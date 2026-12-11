@@ -259,6 +259,7 @@ func TestTLSModes(t *testing.T) {
 func TestClientAuthHeaderAndEndpoints(t *testing.T) {
 	versionJSON := loadFixture(t, "version.json")
 	resourcesJSON := loadFixture(t, "cluster_resources.json")
+	tasksJSON := loadFixture(t, "cluster_tasks.json")
 	qemuJSON := loadFixture(t, "guest_status_qemu.json")
 	lxcJSON := loadFixture(t, "guest_status_lxc.json")
 
@@ -280,6 +281,8 @@ func TestClientAuthHeaderAndEndpoints(t *testing.T) {
 			_, _ = w.Write(versionJSON)
 		case "/api2/json/cluster/resources":
 			_, _ = w.Write(resourcesJSON)
+		case "/api2/json/cluster/tasks":
+			_, _ = w.Write(tasksJSON)
 		case "/api2/json/nodes/pve/qemu/100/status/current":
 			_, _ = w.Write(qemuJSON)
 		case "/api2/json/nodes/pve/lxc/200/status/current":
@@ -335,6 +338,32 @@ func TestClientAuthHeaderAndEndpoints(t *testing.T) {
 	}
 	if lxcStatus.VMID != 200 || lxcStatus.Name != "pihole" || lxcStatus.Status != "running" {
 		t.Fatalf("GuestStatus(lxc) = %+v", lxcStatus)
+	}
+
+	tasks, err := c.ClusterTasks(ctx)
+	if err != nil {
+		t.Fatalf("ClusterTasks() error: %v", err)
+	}
+	if len(tasks) != 3 {
+		t.Fatalf("len(ClusterTasks()) = %d, want 3", len(tasks))
+	}
+	if tasks[0].UPID != "UPID:pve:00002EE1:01234567:67F01300:qmstart:100:labdeck@pve!dev:" ||
+		tasks[0].Node != "pve" || tasks[0].Type != "qmstart" || tasks[0].ID != "100" ||
+		tasks[0].User != "labdeck@pve!dev" || tasks[0].PID != 12001 ||
+		tasks[0].StartTime != 1733900100 || tasks[0].EndTime != 0 || tasks[0].Status != "" {
+		t.Fatalf("tasks[0] (running) = %+v", tasks[0])
+	}
+	if tasks[1].UPID != "UPID:pve:00002E68:01234000:67F010A4:vzshutdown:200:root@pam:" ||
+		tasks[1].Node != "pve" || tasks[1].Type != "vzshutdown" || tasks[1].ID != "200" ||
+		tasks[1].User != "root@pam" || tasks[1].PID != 11880 ||
+		tasks[1].StartTime != 1733899500 || tasks[1].EndTime != 1733899504 || tasks[1].Status != "OK" {
+		t.Fatalf("tasks[1] (stopped OK) = %+v", tasks[1])
+	}
+	if tasks[2].UPID != "UPID:pve:00002DB4:01233900:67F00E4C:qmstop:101:labdeck@pve!dev:" ||
+		tasks[2].Node != "pve" || tasks[2].Type != "qmstop" || tasks[2].ID != "101" ||
+		tasks[2].User != "labdeck@pve!dev" || tasks[2].PID != 11700 ||
+		tasks[2].StartTime != 1733899000 || tasks[2].EndTime != 1733899002 || tasks[2].Status != "VM 101 not running" {
+		t.Fatalf("tasks[2] (stopped error) = %+v", tasks[2])
 	}
 }
 

@@ -192,12 +192,15 @@ func TestBuildHub(t *testing.T) {
 		var logBuf bytes.Buffer
 		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
 
-		hub, err := buildHub(config.ProxmoxConfig{
+		hub, client, err := buildHub(config.ProxmoxConfig{
 			PollInterval: config.Duration(5 * time.Second),
 			ReadOnly:     true,
 		}, logger)
 		if err != nil {
 			t.Fatalf("buildHub unconfigured error: %v", err)
+		}
+		if client != nil {
+			t.Fatalf("expected nil client in unconfigured mode, got %v", client)
 		}
 
 		ctx, cancel := context.WithCancel(context.Background())
@@ -224,7 +227,7 @@ func TestBuildHub(t *testing.T) {
 			TokenID:     testTokenID,
 			TokenSecret: config.Secret(testTokenSecret),
 		}
-		_, err := buildHub(cfg, discardLogger())
+		_, _, err := buildHub(cfg, discardLogger())
 		if err == nil {
 			t.Fatal("expected error when proxmox.url is missing")
 		}

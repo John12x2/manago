@@ -106,3 +106,16 @@ type TaskLogEntry struct {
 	LineNumber int    `json:"n"`
 	Text       string `json:"t"`
 }
+
+// ClusterTask represents an entry returned by GET /api2/json/cluster/tasks.
+type ClusterTask struct {
+	UPID      string `json:"upid"`
+	Node      string `json:"node"`
+	Type      string `json:"type"`
+	ID        string `json:"id"`
+	User      string `json:"user"`
+	Status    string `json:"status"`
+	StartTime int64  `json:"starttime"`
+	EndTime   int64  `json:"endtime"`
+	PID       int    `json:"pid"`
+}

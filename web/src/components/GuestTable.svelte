@@ -1,6 +1,6 @@
 <script lang="ts">
   import { formatBytes, formatPercent, formatUptime } from '../lib/format.ts';
-  import type { GuestStatus, GuestSummary, SortDir, SortField } from '../lib/types.ts';
+  import type { GuestStatus, GuestSummary, PowerAction, SortDir, SortField } from '../lib/types.ts';
 
   interface Props {
     guests: GuestSummary[];
@@ -9,11 +9,28 @@
     hasFilters: boolean;
     activeTag: string;
     showNode?: boolean;
+    readOnly?: boolean;
+    selectedIds: Set<string>;
     sort: SortField;
     dir: SortDir;
     onSort: (field: SortField) => void;
+    onToggleSelect: (id: string) => void;
+    onPowerAction: (guest: GuestSummary, action: PowerAction) => void;
     onToggleTag: (tag: string) => void;
     onClearFilters: () => void;
+  }
+
+  interface SecondaryAction {
+    action: PowerAction;
+    label: string;
+    danger: boolean;
+  }
+
+  interface MenuPosition {
+    key: string;
+    top: number;
+    right: number;
+    openUp: boolean;
   }
 
   let {
@@ -23,12 +40,23 @@
     hasFilters,
     activeTag,
     showNode = true,
+    readOnly = false,
+    selectedIds,
     sort,
     dir,
     onSort,
+    onToggleSelect,
+    onPowerAction,
     onToggleTag,
     onClearFilters,
   }: Props = $props();
+
+  let openMenu = $state<MenuPosition | null>(null);
+  let lastTrigger: HTMLButtonElement | null = null;
+
+  function guestKey(guest: GuestSummary): string {
+    return guest.id || `${guest.type}/${guest.vmid}`;
+  }
 
   function guestTypeLabel(type: string): string {
     if (type === 'qemu') {
@@ -48,11 +76,14 @@
     return `${guestTypeLabel(guest.type)} ${guest.vmid}`;
   }
 
-  function statusTone(status: GuestStatus): 'ok' | 'warn' | 'muted' {
+  function statusTone(status: GuestStatus): 'ok' | 'warn' | 'accent' | 'muted' {
     switch (status) {
       case 'running':
         return 'ok';
+      case 'starting':
+        return 'accent';
       case 'paused':
+      case 'stopping':
         return 'warn';
       default:
         return 'muted';
@@ -67,8 +98,114 @@
         return 'Stopped';
       case 'paused':
         return 'Paused';
+      case 'starting':
+        return 'Starting';
+      case 'stopping':
+        return 'Stopping';
       default:
         return 'Unknown';
+    }
+  }
+
+  function isTransient(status: GuestStatus): boolean {
+    return status === 'starting' || status === 'stopping';
+  }
+
+  function isActionDisabled(guest: GuestSummary): boolean {
+    return readOnly || guest.template || isTransient(guest.status);
+  }
+
+  function primaryActionFor(guest: GuestSummary): {
+    action: PowerAction;
+    label: string;
+    kind: 'primary' | 'secondary';
+  } {
+    if (guest.status === 'starting') {
+      return { action: 'start', label: 'Starting...', kind: 'secondary' };
+    }
+    if (guest.status === 'stopping') {
+      return { action: 'shutdown', label: 'Stopping...', kind: 'secondary' };
+    }
+    if (guest.status === 'running') {
+      return { action: 'shutdown', label: 'Shutdown', kind: 'secondary' };
+    }
+    return { action: 'start', label: 'Start', kind: 'primary' };
+  }
+
+  function secondaryActionsFor(guest: GuestSummary): SecondaryAction[] {
+    if (guest.template || isTransient(guest.status)) {
+      return [];
+    }
+    if (guest.status === 'running') {
+      return [
+        { action: 'reboot', label: 'Reboot', danger: false },
+        { action: 'stop', label: 'Force Stop', danger: true },
+      ];
+    }
+    if (guest.status === 'paused') {
+      return [{ action: 'stop', label: 'Force Stop', danger: true }];
+    }
+    if (guest.status === 'unknown') {
+      return [
+        { action: 'shutdown', label: 'Shutdown', danger: false },
+        { action: 'reboot', label: 'Reboot', danger: false },
+        { action: 'stop', label: 'Force Stop', danger: true },
+      ];
+    }
+    return [];
+  }
+
+  function closeMenu(restoreFocus = false): void {
+    openMenu = null;
+    if (restoreFocus && lastTrigger && lastTrigger.isConnected) {
+      lastTrigger.focus();
+    }
+    lastTrigger = null;
+  }
+
+  function toggleMenu(key: string, trigger: HTMLButtonElement): void {
+    if (openMenu?.key === key) {
+      closeMenu(false);
+      return;
+    }
+    const rect = trigger.getBoundingClientRect();
+    const spaceBelow = window.innerHeight - rect.bottom;
+    const openUp = spaceBelow < 140 && rect.top > 140;
+    openMenu = {
+      key,
+      top: openUp ? rect.top - 4 : rect.bottom + 4,
+      right: Math.max(8, window.innerWidth - rect.right),
+      openUp,
+    };
+    lastTrigger = trigger;
+  }
+
+  function handleMenuAction(guest: GuestSummary, action: PowerAction): void {
+    closeMenu(false);
+    onPowerAction(guest, action);
+  }
+
+  function handleWindowKeydown(event: KeyboardEvent): void {
+    if (openMenu !== null && event.key === 'Escape') {
+      event.preventDefault();
+      closeMenu(true);
+    }
+  }
+
+  function handleWindowPointerDown(event: PointerEvent): void {
+    if (openMenu === null) {
+      return;
+    }
+    const target = event.target;
+    if (target instanceof Element && target.closest('.action-menu-wrap[data-open="true"]')) {
+      return;
+    }
+    closeMenu(false);
+  }
+
+  function handleScrollOrResize(): void {
+    if (openMenu !== null) {
+      closeMenu(false);
     }
   }
 
@@ -80,12 +217,20 @@
   }
 </script>
 
+<svelte:window
+  onkeydown={handleWindowKeydown}
+  onpointerdown={handleWindowPointerDown}
+  onscroll={handleScrollOrResize}
+  onresize={handleScrollOrResize}
+/>
+
 {#if loading}
   <div class="table-wrap" aria-busy="true">
     <span class="sr-only">Loading guests table...</span>
     <table class="guest-table" aria-label="Guests">
       <thead>
         <tr>
+          <th scope="col" class="col-select"><span class="sr-only">Select</span></th>
           <th scope="col">Status</th>
           <th scope="col">VMID</th>
           <th scope="col">Name</th>
@@ -95,11 +240,13 @@
           <th scope="col">CPU %</th>
           <th scope="col">RAM</th>
           <th scope="col">Uptime</th>
+          <th scope="col" class="col-actions">Actions</th>
         </tr>
       </thead>
       <tbody>
         {#each [0, 1, 2, 3, 4] as idx (idx)}
           <tr aria-hidden="true">
+            <td><div class="skeleton skeleton-check"></div></td>
             <td><div class="skeleton skeleton-pill"></div></td>
             <td><div class="skeleton skeleton-cell-sm"></div></td>
             <td><div class="skeleton skeleton-line"></div></td>
@@ -109,6 +256,7 @@
             <td><div class="skeleton skeleton-cell-sm"></div></td>
             <td><div class="skeleton skeleton-line"></div></td>
             <td><div class="skeleton skeleton-cell-sm"></div></td>
+            <td><div class="skeleton skeleton-pill"></div></td>
           </tr>
         {/each}
       </tbody>
@@ -130,10 +278,11 @@
     {/if}
   </section>
 {:else}
-  <div class="table-wrap">
+  <div class="table-wrap" onscroll={handleScrollOrResize}>
     <table class="guest-table" aria-label="Guests">
       <thead>
         <tr>
+          <th scope="col" class="col-select"><span class="sr-only">Select</span></th>
           <th scope="col">Status</th>
           <th scope="col" aria-sort={ariaSortFor('vmid')}>
             <button type="button" class="sort-header-btn" onclick={() => onSort('vmid')}>
@@ -179,13 +328,35 @@
             </button>
           </th>
           <th scope="col">Uptime</th>
+          <th scope="col" class="col-actions">Actions</th>
         </tr>
       </thead>
       <tbody>
-        {#each guests as guest (guest.id || `${guest.type}-${guest.vmid}`)}
+        {#each guests as guest (guestKey(guest))}
+          {@const key = guestKey(guest)}
+          {@const displayName = guestDisplayName(guest)}
           {@const tone = statusTone(guest.status)}
           {@const uptimeText = formatUptime(guest.uptime, guest.status)}
-          <tr>
+          {@const primary = primaryActionFor(guest)}
+          {@const secondary = secondaryActionsFor(guest)}
+          {@const disabled = isActionDisabled(guest)}
+          {@const selected = !guest.template && selectedIds.has(key)}
+          {@const menuOpen = openMenu?.key === key && !disabled}
+          <tr data-selected={selected}>
+            <td class="col-select">
+              {#if !guest.template}
+                <label class="select-check-label">
+                  <input
+                    type="checkbox"
+                    class="select-checkbox"
+                    checked={selected}
+                    disabled={readOnly}
+                    aria-label={`Select ${displayName} (#${guest.vmid})`}
+                    onchange={() => onToggleSelect(key)}
+                  />
+                </label>
+              {/if}
+            </td>
             <td>
               <span class="status-badge" data-tone={tone}>
                 {#if guest.status === 'running'}
@@ -193,6 +364,14 @@
                     <path
                       fill-rule="evenodd"
                       d="M10 18a8 8 0 1 0 0-16 8 8 0 0 0 0 16ZM9.555 7.168A1 1 0 0 0 8 8v4a1 1 0 0 0 1.555.832l3-2a1 1 0 0 0 0-1.664l-3-2Z"
+                      clip-rule="evenodd"
+                    />
+                  </svg>
+                {:else if guest.status === 'starting' || guest.status === 'stopping'}
+                  <svg class="icon-sm" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                    <path
+                      fill-rule="evenodd"
+                      d="M10 18a8 8 0 1 0 0-16 8 8 0 0 0 0 16Zm.75-11.25a.75.75 0 0 0-1.5 0v3.5c0 .199.079.39.22.53l2.25 2.25a.75.75 0 1 0 1.06-1.06l-2.03-2.03V6.75Z"
                       clip-rule="evenodd"
                     />
                   </svg>
@@ -228,7 +407,7 @@
             <td>
               <div class="table-name-cell">
                 <div class="table-name-top">
-                  <span class="table-guest-name">{guestDisplayName(guest)}</span>
+                  <span class="table-guest-name">{displayName}</span>
                   <span class="type-badge" data-type={guest.type}>
                     {guestTypeLabel(guest.type)}
                   </span>
@@ -263,6 +442,66 @@
               {formatBytes(guest.mem)} / {formatBytes(guest.max_mem)}
             </td>
             <td class="mono-cell">{uptimeText}</td>
+            <td class="col-actions">
+              {#if !guest.template}
+                <div class="table-actions">
+                  <button
+                    type="button"
+                    class={primary.kind === 'primary'
+                      ? 'btn-primary action-primary-btn'
+                      : 'btn-secondary action-primary-btn'}
+                    {disabled}
+                    aria-label={`${primary.label} ${displayName} (#${guest.vmid})`}
+                    onclick={() => onPowerAction(guest, primary.action)}
+                  >
+                    <span>{primary.label}</span>
+                  </button>
+
+                  {#if secondary.length > 0}
+                    <div class="action-menu-wrap" data-open={menuOpen}>
+                      <button
+                        type="button"
+                        class="btn-secondary kebab-btn"
+                        {disabled}
+                        aria-haspopup="menu"
+                        aria-expanded={menuOpen}
+                        aria-label={`More actions for ${displayName} (#${guest.vmid})`}
+                        onclick={(e) => toggleMenu(key, e.currentTarget)}
+                      >
+                        <svg class="icon-sm" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                          <path
+                            d="M10 3a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3ZM10 8.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3ZM11.5 15.5a1.5 1.5 0 1 0-3 0 1.5 1.5 0 0 0 3 0Z"
+                          />
+                        </svg>
+                      </button>
+
+                      {#if menuOpen && openMenu}
+                        <div
+                          class="action-menu action-menu-fixed"
+                          role="menu"
+                          aria-label={`Actions for ${displayName}`}
+                          style:top={`${openMenu.top}px`}
+                          style:right={`${openMenu.right}px`}
+                          data-open-up={openMenu.openUp}
+                        >
+                          {#each secondary as item (item.action)}
+                            <button
+                              type="button"
+                              role="menuitem"
+                              class="action-menu-item"
+                              data-danger={item.danger}
+                              onclick={() => handleMenuAction(guest, item.action)}
+                            >
+                              {item.label}
+                            </button>
+                          {/each}
+                        </div>
+                      {/if}
+                    </div>
+                  {/if}
+                </div>
+              {/if}
+            </td>
           </tr>
         {/each}
       </tbody>

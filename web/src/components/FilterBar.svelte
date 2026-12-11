@@ -13,6 +13,10 @@
     availableTags: string[];
     filteredCount: number;
     totalCount: number;
+    readOnly?: boolean;
+    selectableCount?: number;
+    allSelected?: boolean;
+    onToggleSelectAll?: () => void;
     onChange: (next: FilterState) => void;
     onClear: () => void;
   }
@@ -22,6 +26,10 @@
     availableTags,
     filteredCount,
     totalCount,
+    readOnly = false,
+    selectableCount = 0,
+    allSelected = false,
+    onToggleSelectAll,
     onChange,
     onClear,
   }: Props = $props();
@@ -211,10 +219,17 @@
     <p class="results-count" aria-live="polite">
       Showing {filteredCount} of {totalCount} guests
     </p>
-    {#if activeFilters}
-      <button type="button" class="btn-ghost clear-btn" onclick={onClear}>
-        Clear filters
-      </button>
-    {/if}
+    <div class="filter-meta-actions">
+      {#if !readOnly && selectableCount > 0 && onToggleSelectAll}
+        <button type="button" class="btn-ghost meta-action-btn" onclick={onToggleSelectAll}>
+          {allSelected ? 'Deselect all' : `Select all (${selectableCount})`}
+        </button>
+      {/if}
+      {#if activeFilters}
+        <button type="button" class="btn-ghost clear-btn" onclick={onClear}>
+          Clear filters
+        </button>
+      {/if}
+    </div>
   </div>
 </section>

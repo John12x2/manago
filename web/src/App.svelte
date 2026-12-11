@@ -1,12 +1,19 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import BulkActionBar from './components/BulkActionBar.svelte';
+  import ConfirmDialog from './components/ConfirmDialog.svelte';
   import FilterBar from './components/FilterBar.svelte';
   import GuestCards from './components/GuestCards.svelte';
   import GuestTable from './components/GuestTable.svelte';
   import NodeSummaryStrip from './components/NodeSummaryStrip.svelte';
+  import TasksDrawer from './components/TasksDrawer.svelte';
+  import ToastStack from './components/ToastStack.svelte';
+  import { triggerBulkPower, triggerPowerAction } from './lib/api.ts';
   import {
+    actionRequiresConfirmation,
     collectTags,
     filterAndSortGuests,
+    formatActionLabel,
     formatRelativeTime,
     hasActiveFilters,
     parseFilterState,
@@ -14,13 +21,41 @@
   } from './lib/format.ts';
   import { connectEvents } from './lib/sse.ts';
   import { applyTheme, getStoredTheme } from './lib/theme.ts';
-  import type { FilterState, Snapshot, SortField, StreamState, ThemeMode } from './lib/types.ts';
+  import type {
+    BulkPowerTarget,
+    FilterState,
+    GuestSummary,
+    PowerAction,
+    Snapshot,
+    SortField,
+    StreamState,
+    ThemeMode,
+    ToastItem,
+  } from './lib/types.ts';
+
+  interface PendingConfirmation {
+    action: PowerAction;
+    guests: GuestSummary[];
+    title: string;
+    description: string;
+    targets: string[];
+    confirmLabel: string;
+    tone: 'primary' | 'warn' | 'danger';
+  }
+
+  interface OptimisticMeta {
+    action: PowerAction;
+    startedAt: number;
+    sawTransition: boolean;
+  }
 
   const THEME_OPTIONS: ReadonlyArray<{ value: ThemeMode; label: string }> = [
     { value: 'system', label: 'System' },
     { value: 'light', label: 'Light' },
     { value: 'dark', label: 'Dark' },
   ];
+
+  const TOAST_AUTO_DISMISS_MS = 7000;
 
   let snapshot = $state<Snapshot | null>(null);
   let streamState = $state<StreamState>('connecting');
@@ -30,17 +65,373 @@
   );
   let nowMs = $state<number>(Date.now());
 
+  let optimisticStatus = $state<Record<string, 'starting' | 'stopping'>>({});
+  let selectedIds = $state<Set<string>>(new Set());
+  let toasts = $state<ToastItem[]>([]);
+  let pendingConfirm = $state<PendingConfirmation | null>(null);
+  let drawerOpen = $state(false);
+  let drawerTarget = $state<{ node: string; upid: string } | null>(null);
+  let drawerRunningCount = $state(0);
+
+  const optimisticMeta = new Map<string, OptimisticMeta>();
+  const toastTimers = new Map<string, number>();
+  let toastSeq = 0;
+
   let hasReceivedInitial = $derived(snapshot !== null);
   let showAlertBanner = $derived(
     hasReceivedInitial && snapshot !== null && !snapshot.connected,
   );
+  let readOnly = $derived(snapshot?.read_only ?? false);
   let nodes = $derived(snapshot?.nodes ?? []);
   let allGuests = $derived(snapshot?.guests ?? []);
   let runningCount = $derived(allGuests.filter((g) => g.status === 'running').length);
   let totalCount = $derived(allGuests.length);
   let availableTags = $derived(collectTags(allGuests));
-  let filteredGuests = $derived(filterAndSortGuests(allGuests, filterState));
+  let sortedFilteredGuests = $derived(filterAndSortGuests(allGuests, filterState));
+  let filteredGuests = $derived(
+    sortedFilteredGuests.map((guest) => {
+      const override = optimisticStatus[guestKey(guest)];
+      return override ? { ...guest, status: override } : guest;
+    }),
+  );
   let activeFilters = $derived(hasActiveFilters(filterState));
+
+  let selectableFilteredKeys = $derived(
+    filteredGuests.filter((g) => !g.template).map((g) => guestKey(g)),
+  );
+  let allVisibleSelected = $derived(
+    selectableFilteredKeys.length > 0 &&
+      selectableFilteredKeys.every((key) => selectedIds.has(key)),
+  );
+  let activeTasksCount = $derived(
+    Math.max(drawerOpen ? drawerRunningCount : 0, Object.keys(optimisticStatus).length),
+  );
+
+  function guestKey(guest: GuestSummary): string {
+    return guest.id || `${guest.type}/${guest.vmid}`;
+  }
+
+  function guestLabel(guest: GuestSummary): string {
+    const trimmed = guest.name.trim();
+    const base = trimmed || `${guest.type === 'lxc' ? 'LXC' : 'VM'} ${guest.vmid}`;
+    return `${base} (#${guest.vmid})`;
+  }
+
+  function setOptimistic(guests: GuestSummary[], action: PowerAction): void {
+    const next = { ...optimisticStatus };
+    const status: 'starting' | 'stopping' = action === 'start' ? 'starting' : 'stopping';
+    const now = Date.now();
+    for (const guest of guests) {
+      const key = guestKey(guest);
+      next[key] = status;
+      optimisticMeta.set(key, {
+        action,
+        startedAt: now,
+        sawTransition: false,
+      });
+    }
+    optimisticStatus = next;
+  }
+
+  function clearOptimisticKeys(keys: string[]): void {
+    let changed = false;
+    const next = { ...optimisticStatus };
+    for (const key of keys) {
+      if (key in next) {
+        delete next[key];
+        changed = true;
+      }
+      optimisticMeta.delete(key);
+    }
+    if (changed) {
+      optimisticStatus = next;
+    }
+  }
+
+  function reconcileSnapshot(snap: Snapshot): void {
+    const guestMap = new Map<string, GuestSummary>();
+    for (const g of snap.guests) {
+      guestMap.set(guestKey(g), g);
+    }
+
+    const toClear: string[] = [];
+    const now = Date.now();
+    for (const [key, override] of Object.entries(optimisticStatus)) {
+      const guest = guestMap.get(key);
+      const meta = optimisticMeta.get(key);
+      if (!guest || !meta) {
+        toClear.push(key);
+        continue;
+      }
+
+      const elapsed = now - meta.startedAt;
+      if (override === 'starting' && guest.status === 'running') {
+        toClear.push(key);
+      } else if (
+        (meta.action === 'shutdown' || meta.action === 'stop') &&
+        guest.status === 'stopped'
+      ) {
+        toClear.push(key);
+      } else if (meta.action === 'reboot') {
+        if (guest.status === 'stopped') {
+          meta.sawTransition = true;
+        } else if (
+          (meta.sawTransition && guest.status === 'running') ||
+          elapsed >= 8000
+        ) {
+          toClear.push(key);
+        }
+      } else if (elapsed >= 30_000) {
+        toClear.push(key);
+      }
+    }
+    if (toClear.length > 0) {
+      clearOptimisticKeys(toClear);
+    }
+
+    if (snap.read_only) {
+      if (selectedIds.size > 0) {
+        selectedIds = new Set();
+      }
+      return;
+    }
+
+    if (selectedIds.size > 0) {
+      let pruned = false;
+      const next = new Set<string>();
+      for (const id of selectedIds) {
+        const g = guestMap.get(id);
+        if (g && !g.template) {
+          next.add(id);
+        } else {
+          pruned = true;
+        }
+      }
+      if (pruned) {
+        selectedIds = next;
+      }
+    }
+  }
+
+  function dismissToast(id: string): void {
+    const timer = toastTimers.get(id);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      toastTimers.delete(id);
+    }
+    toasts = toasts.filter((t) => t.id !== id);
+  }
+
+  function pushToast(input: Omit<ToastItem, 'id'>): void {
+    const id = `toast-${++toastSeq}`;
+    const item: ToastItem = { id, ...input };
+    toasts = [...toasts, item];
+    if (item.tone !== 'err') {
+      const timer = window.setTimeout(() => {
+        dismissToast(id);
+      }, TOAST_AUTO_DISMISS_MS);
+      toastTimers.set(id, timer);
+    }
+  }
+
+  function buildConfirmation(action: PowerAction, guests: GuestSummary[]): PendingConfirmation {
+    const actionLabel = formatActionLabel(action);
+    const isBulk = guests.length > 1;
+    const singleLabel = guests.length === 1 ? guestLabel(guests[0]) : '';
+    const title = isBulk
+      ? `${actionLabel} ${guests.length} guests?`
+      : `${actionLabel} ${singleLabel}?`;
+
+    let description = '';
+    if (action === 'stop') {
+      description = isBulk
+        ? 'Force stop immediately powers off the selected guests without a graceful OS shutdown. Unsaved data may be lost.'
+        : `Force stop immediately powers off ${singleLabel} without a graceful OS shutdown. Unsaved data may be lost.`;
+    } else if (action === 'reboot') {
+      description = isBulk
+        ? 'Rebooting will restart the selected guests and interrupt active connections and processes.'
+        : `Rebooting will restart ${singleLabel} and interrupt active connections and processes.`;
+    } else {
+      description = isBulk
+        ? 'Graceful shutdown sends an ACPI/shutdown signal to the selected guests.'
+        : `Graceful shutdown sends an ACPI/shutdown signal to ${singleLabel}.`;
+    }
+
+    return {
+      action,
+      guests,
+      title,
+      description,
+      targets: isBulk ? guests.map((g) => guestLabel(g)) : [],
+      confirmLabel: isBulk ? `${actionLabel} (${guests.length})` : actionLabel,
+      tone: action === 'stop' ? 'danger' : 'warn',
+    };
+  }
+
+  async function executeSinglePower(guest: GuestSummary, action: PowerAction): Promise<void> {
+    const key = guestKey(guest);
+    const label = guestLabel(guest);
+    const actionLabel = formatActionLabel(action);
+    setOptimistic([guest], action);
+
+    try {
+      const res = await triggerPowerAction(guest.node, guest.type, guest.vmid, action);
+      pushToast({
+        tone: 'ok',
+        message: `${actionLabel} started for ${label}`,
+        taskNode: res.node,
+        taskUpid: res.upid,
+      });
+    } catch (err) {
+      clearOptimisticKeys([key]);
+      const msg = err instanceof Error ? err.message : 'Request failed';
+      pushToast({
+        tone: 'err',
+        message: `${actionLabel} failed for ${label}: ${msg}`,
+      });
+    }
+  }
+
+  async function executeBulkPower(guests: GuestSummary[], action: PowerAction): Promise<void> {
+    if (guests.length === 0) {
+      return;
+    }
+    const actionLabel = formatActionLabel(action);
+    const keys = guests.map((g) => guestKey(g));
+    const byTarget = new Map<string, GuestSummary>();
+    const targets: BulkPowerTarget[] = guests.map((g) => {
+      byTarget.set(`${g.node}:${g.type}:${g.vmid}`, g);
+      return { node: g.node, type: g.type, vmid: g.vmid };
+    });
+
+    setOptimistic(guests, action);
+    selectedIds = new Set();
+
+    try {
+      const res = await triggerBulkPower(action, targets);
+      const failedKeys: string[] = [];
+
+      for (const item of res.results) {
+        const matched = byTarget.get(`${item.node}:${item.type}:${item.vmid}`);
+        const label = matched ? guestLabel(matched) : `${item.type.toUpperCase()} #${item.vmid}`;
+        if (item.ok) {
+          pushToast({
+            tone: 'ok',
+            message: `${actionLabel} started for ${label}`,
+            taskNode: item.node,
+            taskUpid: item.upid,
+          });
+        } else {
+          if (matched) {
+            failedKeys.push(guestKey(matched));
+          }
+          pushToast({
+            tone: 'err',
+            message: `${actionLabel} failed for ${label}: ${item.error || 'Unknown error'}`,
+          });
+        }
+      }
+
+      if (failedKeys.length > 0) {
+        clearOptimisticKeys(failedKeys);
+      }
+    } catch (err) {
+      clearOptimisticKeys(keys);
+      const msg = err instanceof Error ? err.message : 'Request failed';
+      pushToast({
+        tone: 'err',
+        message: `Bulk ${actionLabel.toLowerCase()} failed: ${msg}`,
+      });
+    }
+  }
+
+  function handleSinglePowerRequest(guest: GuestSummary, action: PowerAction): void {
+    if (readOnly || guest.template) {
+      return;
+    }
+    if (!actionRequiresConfirmation(action)) {
+      void executeSinglePower(guest, action);
+      return;
+    }
+    pendingConfirm = buildConfirmation(action, [guest]);
+  }
+
+  function handleBulkPowerRequest(action: PowerAction): void {
+    if (readOnly) {
+      return;
+    }
+    const targets = allGuests.filter((g) => !g.template && selectedIds.has(guestKey(g)));
+    if (targets.length === 0) {
+      return;
+    }
+    if (!actionRequiresConfirmation(action)) {
+      void executeBulkPower(targets, action);
+      return;
+    }
+    pendingConfirm = buildConfirmation(action, targets);
+  }
+
+  function handleConfirmDialog(): void {
+    const current = pendingConfirm;
+    pendingConfirm = null;
+    if (!current) {
+      return;
+    }
+    if (current.guests.length === 1) {
+      void executeSinglePower(current.guests[0], current.action);
+    } else {
+      void executeBulkPower(current.guests, current.action);
+    }
+  }
+
+  function handleCancelDialog(): void {
+    pendingConfirm = null;
+  }
+
+  function handleToggleSelect(id: string): void {
+    if (readOnly) {
+      return;
+    }
+    const next = new Set(selectedIds);
+    if (next.has(id)) {
+      next.delete(id);
+    } else {
+      next.add(id);
+    }
+    selectedIds = next;
+  }
+
+  function handleToggleSelectAll(): void {
+    if (readOnly || selectableFilteredKeys.length === 0) {
+      return;
+    }
+    const next = new Set(selectedIds);
+    if (allVisibleSelected) {
+      for (const key of selectableFilteredKeys) {
+        next.delete(key);
+      }
+    } else {
+      for (const key of selectableFilteredKeys) {
+        next.add(key);
+      }
+    }
+    selectedIds = next;
+  }
+
+  function handleClearSelection(): void {
+    selectedIds = new Set();
+  }
+
+  function openTasksDrawer(target: { node: string; upid: string } | null = null): void {
+    drawerTarget = target;
+    drawerOpen = true;
+  }
+
+  function closeTasksDrawer(): void {
+    drawerOpen = false;
+    drawerTarget = null;
+    drawerRunningCount = 0;
+  }
 
   function updateFilterState(next: FilterState): void {
     filterState = next;
@@ -129,6 +520,7 @@
       (snap) => {
         snapshot = snap;
         nowMs = Date.now();
+        reconcileSnapshot(snap);
       },
       (state) => {
         streamState = state;
@@ -138,6 +530,10 @@
     return () => {
       window.removeEventListener('popstate', handlePopState);
       disconnect();
+      for (const timer of toastTimers.values()) {
+        window.clearTimeout(timer);
+      }
+      toastTimers.clear();
     };
   });
 </script>
@@ -195,6 +591,28 @@
         <span>{streamLabel(streamState)}</span>
       </span>
 
+      <button
+        type="button"
+        class="btn-secondary tasks-trigger-btn"
+        aria-haspopup="dialog"
+        aria-expanded={drawerOpen}
+        onclick={() => openTasksDrawer(null)}
+      >
+        <svg class="icon-sm" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+          <path
+            fill-rule="evenodd"
+            d="M6 4.75A.75.75 0 0 1 6.75 4h10.5a.75.75 0 0 1 0 1.5H6.75A.75.75 0 0 1 6 4.75ZM6 10a.75.75 0 0 1 .75-.75h10.5a.75.75 0 0 1 0 1.5H6.75A.75.75 0 0 1 6 10Zm0 5.25a.75.75 0 0 1 .75-.75h10.5a.75.75 0 0 1 0 1.5H6.75a.75.75 0 0 1-.75-.75ZM3.25 4.75a.75.75 0 1 1-1.5 0 .75.75 0 0 1 1.5 0Zm0 5.25a.75.75 0 1 1-1.5 0 .75.75 0 0 1 1.5 0Zm0 5.25a.75.75 0 1 1-1.5 0 .75.75 0 0 1 1.5 0Z"
+            clip-rule="evenodd"
+          />
+        </svg>
+        <span>Tasks</span>
+        {#if activeTasksCount > 0}
+          <span class="tasks-count-badge" aria-label={`${activeTasksCount} active`}>
+            {activeTasksCount}
+          </span>
+        {/if}
+      </button>
+
       <div class="segmented" role="group" aria-label="Theme">
         {#each THEME_OPTIONS as opt (opt.value)}
           <button
@@ -241,8 +659,19 @@
       {availableTags}
       filteredCount={filteredGuests.length}
       {totalCount}
+      {readOnly}
+      selectableCount={selectableFilteredKeys.length}
+      allSelected={allVisibleSelected}
+      onToggleSelectAll={handleToggleSelectAll}
       onChange={updateFilterState}
       onClear={handleClearFilters}
+    />
+
+    <BulkActionBar
+      selectedCount={selectedIds.size}
+      {readOnly}
+      onAction={handleBulkPowerRequest}
+      onClear={handleClearSelection}
     />
 
     {#if filterState.view === 'table'}
@@ -253,9 +682,13 @@
         hasFilters={activeFilters}
         activeTag={filterState.tag}
         showNode={nodes.length > 1}
+        {readOnly}
+        {selectedIds}
         sort={filterState.sort}
         dir={filterState.dir}
         onSort={handleTableSort}
+        onToggleSelect={handleToggleSelect}
+        onPowerAction={handleSinglePowerRequest}
         onToggleTag={handleToggleTag}
         onClearFilters={handleClearFilters}
       />
@@ -267,9 +700,39 @@
         hasFilters={activeFilters}
         activeTag={filterState.tag}
         showNode={nodes.length > 1}
+        {readOnly}
+        {selectedIds}
+        onToggleSelect={handleToggleSelect}
+        onPowerAction={handleSinglePowerRequest}
         onToggleTag={handleToggleTag}
         onClearFilters={handleClearFilters}
       />
     {/if}
   </main>
 </div>
+
+<ConfirmDialog
+  open={pendingConfirm !== null}
+  title={pendingConfirm?.title ?? ''}
+  description={pendingConfirm?.description ?? ''}
+  targets={pendingConfirm?.targets ?? []}
+  confirmLabel={pendingConfirm?.confirmLabel ?? 'Confirm'}
+  tone={pendingConfirm?.tone ?? 'warn'}
+  onConfirm={handleConfirmDialog}
+  onCancel={handleCancelDialog}
+/>
+
+<TasksDrawer
+  open={drawerOpen}
+  initialTask={drawerTarget}
+  onClose={closeTasksDrawer}
+  onRunningCountChange={(count) => {
+    drawerRunningCount = count;
+  }}
+/>
+
+<ToastStack
+  {toasts}
+  onDismiss={dismissToast}
+  onViewTask={(node, upid) => openTasksDrawer({ node, upid })}
+/>

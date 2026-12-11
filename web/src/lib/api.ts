@@ -1,0 +1,114 @@
+import type {
+  BulkPowerResponse,
+  BulkPowerTarget,
+  PowerAction,
+  PowerActionResponse,
+  TaskItem,
+  TaskLogEntry,
+  TaskLogResponse,
+  TasksListResponse,
+} from './types.ts';
+
+/** Error returned when a LabDeck API request responds with a non-2xx status. */
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+/** Safely extracts an API error message from a JSON response, falling back to HTTP status. */
+export async function parseErrorMessage(res: Response): Promise<string> {
+  try {
+    const data: unknown = await res.json();
+    if (
+      typeof data === 'object' &&
+      data !== null &&
+      'error' in data &&
+      typeof (data as { error: unknown }).error === 'string' &&
+      (data as { error: string }).error.trim() !== ''
+    ) {
+      return (data as { error: string }).error;
+    }
+  } catch {
+    // Ignore non-JSON or empty error bodies and fall back to status text.
+  }
+  return `Request failed (HTTP ${res.status})`;
+}
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, init);
+  if (!res.ok) {
+    throw new ApiError(res.status, await parseErrorMessage(res));
+  }
+  return (await res.json()) as T;
+}
+
+/** Triggers a power action on a single QEMU VM or LXC container. */
+export async function triggerPowerAction(
+  node: string,
+  type: string,
+  vmid: number,
+  action: PowerAction,
+): Promise<PowerActionResponse> {
+  const url = `/api/nodes/${encodeURIComponent(node)}/${encodeURIComponent(type)}/${vmid}/power`;
+  return requestJson<PowerActionResponse>(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action }),
+  });
+}
+
+/** Triggers a power action across multiple QEMU/LXC targets. */
+export async function triggerBulkPower(
+  action: PowerAction,
+  targets: BulkPowerTarget[],
+): Promise<BulkPowerResponse> {
+  return requestJson<BulkPowerResponse>('/api/bulk/power', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action, targets }),
+  });
+}
+
+/** Fetches recent cluster tasks from the backend. */
+export async function fetchTasks(signal?: AbortSignal): Promise<TaskItem[]> {
+  const data = await requestJson<TasksListResponse>('/api/tasks', { signal });
+  return data.tasks ?? [];
+}
+
+/** Fetches the current status of a specific node task by UPID. */
+export async function fetchTaskStatus(
+  node: string,
+  upid: string,
+  signal?: AbortSignal,
+): Promise<TaskItem> {
+  const url = `/api/nodes/${encodeURIComponent(node)}/tasks/${encodeURIComponent(upid)}/status`;
+  return requestJson<TaskItem>(url, { signal });
+}
+
+/** Fetches paginated log lines for a specific node task by UPID. */
+export async function fetchTaskLog(
+  node: string,
+  upid: string,
+  start?: number,
+  limit?: number,
+  signal?: AbortSignal,
+): Promise<TaskLogEntry[]> {
+  const params = new URLSearchParams();
+  if (start !== undefined) {
+    params.set('start', String(start));
+  }
+  if (limit !== undefined) {
+    params.set('limit', String(limit));
+  }
+  const query = params.toString();
+  const url = `/api/nodes/${encodeURIComponent(node)}/tasks/${encodeURIComponent(upid)}/log${
+    query ? `?${query}` : ''
+  }`;
+  const data = await requestJson<TaskLogResponse>(url, { signal });
+  return data.lines ?? [];
+}

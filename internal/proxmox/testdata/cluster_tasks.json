@@ -1,0 +1,35 @@
+{
+  "data": [
+    {
+      "upid": "UPID:pve:00002EE1:01234567:67F01300:qmstart:100:labdeck@pve!dev:",
+      "node": "pve",
+      "type": "qmstart",
+      "id": "100",
+      "user": "labdeck@pve!dev",
+      "pid": 12001,
+      "starttime": 1733900100
+    },
+    {
+      "upid": "UPID:pve:00002E68:01234000:67F010A4:vzshutdown:200:root@pam:",
+      "node": "pve",
+      "type": "vzshutdown",
+      "id": "200",
+      "user": "root@pam",
+      "pid": 11880,
+      "starttime": 1733899500,
+      "endtime": 1733899504,
+      "status": "OK"
+    },
+    {
+      "upid": "UPID:pve:00002DB4:01233900:67F00E4C:qmstop:101:labdeck@pve!dev:",
+      "node": "pve",
+      "type": "qmstop",
+      "id": "101",
+      "user": "labdeck@pve!dev",
+      "pid": 11700,
+      "starttime": 1733899000,
+      "endtime": 1733899002,
+      "status": "VM 101 not running"
+    }
+  ]
+}

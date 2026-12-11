@@ -2,6 +2,7 @@ import type {
   FilterState,
   GuestSummary,
   GuestTypeFilter,
+  PowerAction,
   SortDir,
   SortField,
   StatusFilter,
@@ -265,4 +266,86 @@ export function filterAndSortGuests(guests: GuestSummary[], state: FilterState):
     }
     return a.vmid - b.vmid;
   });
+}
+
+const ACTION_LABELS: Record<PowerAction, string> = {
+  start: 'Start',
+  shutdown: 'Shutdown',
+  reboot: 'Reboot',
+  stop: 'Force Stop',
+};
+
+const TASK_TYPE_LABELS: Record<string, string> = {
+  qmstart: 'Start VM',
+  qmshutdown: 'Shutdown VM',
+  qmstop: 'Force stop VM',
+  qmreboot: 'Reboot VM',
+  vzstart: 'Start LXC',
+  vzshutdown: 'Shutdown LXC',
+  vzstop: 'Force stop LXC',
+  vzreboot: 'Reboot LXC',
+  vzdump: 'Backup',
+  qmsnapshot: 'Create snapshot',
+  qmrollback: 'Rollback snapshot',
+};
+
+/** Returns true for any power action that shuts down, reboots, or force-stops a guest. */
+export function actionRequiresConfirmation(action: PowerAction): boolean {
+  return action !== 'start';
+}
+
+/** Formats a power action identifier into a human-readable label. */
+export function formatActionLabel(action: PowerAction): string {
+  return ACTION_LABELS[action];
+}
+
+/** Maps a Proxmox task type identifier to a readable label. */
+export function formatTaskType(type: string): string {
+  if (Object.hasOwn(TASK_TYPE_LABELS, type)) {
+    return TASK_TYPE_LABELS[type];
+  }
+  return type || 'Task';
+}
+
+/** Formats a task duration from Unix start/end timestamps (seconds) into a compact string. */
+export function formatTaskDuration(startSec: number, endSec: number, nowSec?: number): string {
+  if (!Number.isFinite(startSec) || startSec <= 0) {
+    return '—';
+  }
+
+  const refEnd =
+    Number.isFinite(endSec) && endSec > 0 ? endSec : (nowSec ?? Math.floor(Date.now() / 1000));
+  if (!Number.isFinite(refEnd)) {
+    return '—';
+  }
+
+  const diff = Math.max(0, refEnd - startSec);
+  if (diff < 1) {
+    return '< 1s';
+  }
+
+  const total = Math.floor(diff);
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+
+  if (hours > 0) {
+    return `${hours}h ${minutes}m`;
+  }
+  if (minutes > 0) {
+    return `${minutes}m ${secs}s`;
+  }
+  return `${secs}s`;
+}
+
+/** Formats a Unix timestamp in seconds using the local locale, returning '—' when unset. */
+export function formatUnixTimestamp(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) {
+    return '—';
+  }
+  const date = new Date(sec * 1000);
+  if (Number.isNaN(date.getTime())) {
+    return '—';
+  }
+  return date.toLocaleString();
 }

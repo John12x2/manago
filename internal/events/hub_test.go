@@ -639,3 +639,327 @@ func TestHubStartAndCancelExitsCleanly(t *testing.T) {
 		t.Fatalf("expected shutdown not to clobber connected snapshot, got %+v", snap)
 	}
 }
+
+type taskScriptFetcher struct {
+	scriptFetcher
+	waitFn func(ctx context.Context, node, upid string, pollInterval time.Duration) (proxmox.TaskStatus, error)
+}
+
+func (f *taskScriptFetcher) WaitTask(ctx context.Context, node, upid string, pollInterval time.Duration) (proxmox.TaskStatus, error) {
+	return f.waitFn(ctx, node, upid, pollInterval)
+}
+
+func twoGuestResources(qemuStatus, lxcStatus string) []proxmox.Resource {
+	return []proxmox.Resource{
+		{
+			ID:     "node/pve",
+			Type:   "node",
+			Node:   "pve",
+			Status: "online",
+		},
+		{
+			ID:     "qemu/100",
+			Type:   "qemu",
+			Node:   "pve",
+			VMID:   100,
+			Name:   "ubuntu-app",
+			Status: qemuStatus,
+		},
+		{
+			ID:     "lxc/200",
+			Type:   "lxc",
+			Node:   "pve",
+			VMID:   200,
+			Name:   "pihole",
+			Status: lxcStatus,
+		},
+	}
+}
+
+func findGuest(t *testing.T, snap Snapshot, vmid int) GuestSummary {
+	t.Helper()
+	for _, g := range snap.Guests {
+		if g.VMID == vmid {
+			return g
+		}
+	}
+	t.Fatalf("guest %d not found in snapshot: %+v", vmid, snap.Guests)
+	return GuestSummary{}
+}
+
+func TestHubTriggerRefreshImmediatePoll(t *testing.T) {
+	fetcher := &scriptFetcher{
+		fn: func(ctx context.Context, attempt int) ([]proxmox.Resource, error) {
+			return sampleResources(int64(attempt)), nil
+		},
+	}
+
+	hub := NewHub(
+		fetcher,
+		10*time.Second,
+		false,
+		slog.New(slog.NewTextHandler(&syncBuffer{}, nil)),
+	)
+
+	sub, unsub := hub.Subscribe()
+	defer unsub()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		<-hub.Done()
+	}()
+
+	hub.Start(ctx)
+
+	select {
+	case snap := <-sub:
+		if len(snap.Guests) != 1 || snap.Guests[0].Uptime != 1 {
+			t.Fatalf("expected initial poll uptime 1, got %+v", snap.Guests)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for initial poll")
+	}
+
+	start := time.Now()
+	hub.TriggerRefresh()
+	hub.TriggerRefresh() // non-blocking coalesced trigger
+
+	select {
+	case snap := <-sub:
+		if len(snap.Guests) != 1 || snap.Guests[0].Uptime != 2 {
+			t.Fatalf("expected refreshed poll uptime 2, got %+v", snap.Guests)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("TriggerRefresh did not trigger immediate poll before 10s interval")
+	}
+	if elapsed := time.Since(start); elapsed >= 2*time.Second {
+		t.Fatalf("expected immediate refresh, took %v", elapsed)
+	}
+}
+
+func TestHubTrackTaskLifecycle(t *testing.T) {
+	const (
+		upidStart = "UPID:pve:00002EE1:01234567:67F01300:qmstart:100:labdeck@pve!dev:"
+		upidStop  = "UPID:pve:00002E68:01234000:67F010A4:vzshutdown:200:labdeck@pve!dev:"
+	)
+
+	var stateMu sync.Mutex
+	qemuState := "stopped"
+	lxcState := "running"
+
+	startEntered := make(chan time.Duration, 1)
+	releaseStart := make(chan struct{})
+	stopEntered := make(chan struct{}, 1)
+	releaseStop := make(chan struct{})
+
+	fetcher := &taskScriptFetcher{
+		scriptFetcher: scriptFetcher{
+			fn: func(ctx context.Context, attempt int) ([]proxmox.Resource, error) {
+				stateMu.Lock()
+				q := qemuState
+				l := lxcState
+				stateMu.Unlock()
+				return twoGuestResources(q, l), nil
+			},
+		},
+		waitFn: func(ctx context.Context, node, upid string, pollInterval time.Duration) (proxmox.TaskStatus, error) {
+			switch upid {
+			case upidStart:
+				startEntered <- pollInterval
+				select {
+				case <-releaseStart:
+					return proxmox.TaskStatus{UPID: upid, Node: node, Status: "stopped", ExitStatus: "OK"}, nil
+				case <-ctx.Done():
+					return proxmox.TaskStatus{}, ctx.Err()
+				}
+			case upidStop:
+				stopEntered <- struct{}{}
+				select {
+				case <-releaseStop:
+					return proxmox.TaskStatus{UPID: upid, Node: node, Status: "stopped", ExitStatus: "OK"}, nil
+				case <-ctx.Done():
+					return proxmox.TaskStatus{}, ctx.Err()
+				}
+			default:
+				return proxmox.TaskStatus{}, fmt.Errorf("unexpected upid %s", upid)
+			}
+		},
+	}
+
+	hub := NewHub(
+		fetcher,
+		10*time.Second,
+		false,
+		slog.New(slog.NewTextHandler(&syncBuffer{}, nil)),
+		withTaskPollInterval(15*time.Millisecond),
+	)
+
+	sub, unsub := hub.Subscribe()
+	defer unsub()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		<-hub.Done()
+	}()
+
+	hub.Start(ctx)
+
+	// 1. Initial poll: qemu 100 is stopped, lxc 200 is running.
+	select {
+	case snap := <-sub:
+		if g := findGuest(t, snap, 100); g.Status != "stopped" {
+			t.Fatalf("expected initial qemu status stopped, got %q", g.Status)
+		}
+		if g := findGuest(t, snap, 200); g.Status != "running" {
+			t.Fatalf("expected initial lxc status running, got %q", g.Status)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for initial poll")
+	}
+
+	// 2. TrackTask(ActionStart) immediately broadcasts "starting" and launches WaitTask.
+	hub.TrackTask("pve", proxmox.GuestQEMU, 100, proxmox.ActionStart, upidStart)
+
+	select {
+	case snap := <-sub:
+		if g := findGuest(t, snap, 100); g.Status != "starting" {
+			t.Fatalf("expected immediate transient status starting, got %q", g.Status)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for immediate transient starting broadcast")
+	}
+
+	select {
+	case gotInterval := <-startEntered:
+		if gotInterval != 15*time.Millisecond {
+			t.Fatalf("WaitTask pollInterval = %v, want 15ms", gotInterval)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for WaitTask to start")
+	}
+
+	// 3. Intermediate poll while WaitTask is still in progress keeps "starting" override.
+	hub.TriggerRefresh()
+	select {
+	case snap := <-sub:
+		if g := findGuest(t, snap, 100); g.Status != "starting" {
+			t.Fatalf("expected transient status starting across intermediate poll, got %q", g.Status)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for intermediate poll broadcast")
+	}
+
+	// 4. Complete WaitTask -> override cleared and immediate refresh yields final "running" status.
+	stateMu.Lock()
+	qemuState = "running"
+	stateMu.Unlock()
+	close(releaseStart)
+
+	select {
+	case snap := <-sub:
+		if g := findGuest(t, snap, 100); g.Status != "running" {
+			t.Fatalf("expected final qemu status running after WaitTask completion, got %q", g.Status)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for refreshed running snapshot")
+	}
+
+	// 5. TrackTask(ActionShutdown) immediately broadcasts "stopping" and transitions to "stopped".
+	hub.TrackTask("pve", proxmox.GuestLXC, 200, proxmox.ActionShutdown, upidStop)
+
+	select {
+	case snap := <-sub:
+		if g := findGuest(t, snap, 200); g.Status != "stopping" {
+			t.Fatalf("expected immediate transient status stopping, got %q", g.Status)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for immediate transient stopping broadcast")
+	}
+
+	select {
+	case <-stopEntered:
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for stop WaitTask")
+	}
+
+	stateMu.Lock()
+	lxcState = "stopped"
+	stateMu.Unlock()
+	close(releaseStop)
+
+	select {
+	case snap := <-sub:
+		if g := findGuest(t, snap, 200); g.Status != "stopped" {
+			t.Fatalf("expected final lxc status stopped after WaitTask completion, got %q", g.Status)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for refreshed stopped snapshot")
+	}
+}
+
+func TestHubShutdownWithActiveTrackTaskWatcher(t *testing.T) {
+	const upid = "UPID:pve:00002EE1:01234567:67F01300:qmstart:100:labdeck@pve!dev:"
+
+	waitStarted := make(chan struct{})
+	var waitExited atomic.Bool
+
+	fetcher := &taskScriptFetcher{
+		scriptFetcher: scriptFetcher{
+			fn: func(ctx context.Context, attempt int) ([]proxmox.Resource, error) {
+				return twoGuestResources("stopped", "stopped"), nil
+			},
+		},
+		waitFn: func(ctx context.Context, node, gotUPID string, pollInterval time.Duration) (proxmox.TaskStatus, error) {
+			close(waitStarted)
+			<-ctx.Done()
+			// Small delay to verify hub.Done() waits on h.wg.Wait() before closing.
+			time.Sleep(20 * time.Millisecond)
+			waitExited.Store(true)
+			return proxmox.TaskStatus{}, ctx.Err()
+		},
+	}
+
+	hub := NewHub(
+		fetcher,
+		10*time.Second,
+		false,
+		slog.New(slog.NewTextHandler(&syncBuffer{}, nil)),
+		withTaskPollInterval(5*time.Millisecond),
+	)
+
+	sub, unsub := hub.Subscribe()
+	defer unsub()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	hub.Start(ctx)
+
+	select {
+	case <-sub:
+	case <-time.After(time.Second):
+		cancel()
+		t.Fatalf("timed out waiting for initial poll")
+	}
+
+	hub.TrackTask("pve", proxmox.GuestQEMU, 100, proxmox.ActionStart, upid)
+
+	select {
+	case <-waitStarted:
+	case <-time.After(time.Second):
+		cancel()
+		t.Fatalf("timed out waiting for WaitTask goroutine to start")
+	}
+
+	cancel()
+
+	select {
+	case <-hub.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for hub.Done() during active TrackTask shutdown")
+	}
+
+	if !waitExited.Load() {
+		t.Fatalf("hub.Done() closed before active WaitTask watcher exited")
+	}
+}

@@ -1,18 +1,23 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  actionRequiresConfirmation,
   collectTags,
   defaultFilterState,
   filterAndSortGuests,
+  formatActionLabel,
   formatBytes,
   formatPercent,
   formatRelativeTime,
+  formatTaskDuration,
+  formatTaskType,
+  formatUnixTimestamp,
   formatUptime,
   hasActiveFilters,
   parseFilterState,
   serializeFilterState,
 } from './format.ts';
-import type { FilterState, GuestStatus, GuestSummary } from './types.ts';
+import type { FilterState, GuestStatus, GuestSummary, PowerAction } from './types.ts';
 
 function makeGuest(overrides: Partial<GuestSummary> = {}): GuestSummary {
   return {
@@ -233,4 +238,75 @@ test('filterAndSortGuests handles 30 guests cleanly', () => {
   assert.equal(allSortedByName.length, 30);
   assert.equal(allSortedByName[0].name, 'guest-01');
   assert.equal(allSortedByName[29].name, 'guest-30');
+});
+
+test('actionRequiresConfirmation only exempts start', () => {
+  assert.equal(actionRequiresConfirmation('start'), false);
+  assert.equal(actionRequiresConfirmation('shutdown'), true);
+  assert.equal(actionRequiresConfirmation('reboot'), true);
+  assert.equal(actionRequiresConfirmation('stop'), true);
+});
+
+test('formatActionLabel maps all power actions to display labels', () => {
+  const cases: Array<[PowerAction, string]> = [
+    ['start', 'Start'],
+    ['shutdown', 'Shutdown'],
+    ['reboot', 'Reboot'],
+    ['stop', 'Force Stop'],
+  ];
+  for (const [action, expected] of cases) {
+    assert.equal(formatActionLabel(action), expected);
+  }
+});
+
+test('formatTaskType maps known Proxmox task types and falls back cleanly', () => {
+  const known: Array<[string, string]> = [
+    ['qmstart', 'Start VM'],
+    ['qmshutdown', 'Shutdown VM'],
+    ['qmstop', 'Force stop VM'],
+    ['qmreboot', 'Reboot VM'],
+    ['vzstart', 'Start LXC'],
+    ['vzshutdown', 'Shutdown LXC'],
+    ['vzstop', 'Force stop LXC'],
+    ['vzreboot', 'Reboot LXC'],
+    ['vzdump', 'Backup'],
+    ['qmsnapshot', 'Create snapshot'],
+    ['qmrollback', 'Rollback snapshot'],
+  ];
+  for (const [type, expected] of known) {
+    assert.equal(formatTaskType(type), expected);
+  }
+
+  assert.equal(formatTaskType('qmclone'), 'qmclone');
+  assert.equal(formatTaskType(''), 'Task');
+  assert.equal(formatTaskType('toString'), 'toString');
+});
+
+test('formatTaskDuration handles completed, running, sub-second, and edge cases', () => {
+  assert.equal(formatTaskDuration(0, 1000), '—');
+  assert.equal(formatTaskDuration(-5, 1000), '—');
+  assert.equal(formatTaskDuration(Number.NaN, 1000), '—');
+
+  // Completed tasks (< 1s, seconds, minutes, hours)
+  assert.equal(formatTaskDuration(1000, 1000), '< 1s');
+  assert.equal(formatTaskDuration(1000, 1000.4), '< 1s');
+  assert.equal(formatTaskDuration(1010, 1000), '< 1s');
+  assert.equal(formatTaskDuration(1000, 1012), '12s');
+  assert.equal(formatTaskDuration(1000, 1000 + 2 * 60 + 5), '2m 5s');
+  assert.equal(formatTaskDuration(1000, 1000 + 1 * 3600 + 4 * 60 + 9), '1h 4m');
+
+  // Running tasks (endSec = 0 uses nowSec)
+  assert.equal(formatTaskDuration(2000, 0, 2045), '45s');
+  assert.equal(formatTaskDuration(2000, 0, 2000), '< 1s');
+  assert.equal(formatTaskDuration(2000, 0, 2000 + 3 * 60 + 20), '3m 20s');
+});
+
+test('formatUnixTimestamp formats valid Unix seconds and handles non-positive/invalid values', () => {
+  assert.equal(formatUnixTimestamp(0), '—');
+  assert.equal(formatUnixTimestamp(-100), '—');
+  assert.equal(formatUnixTimestamp(Number.NaN), '—');
+  assert.equal(formatUnixTimestamp(Number.POSITIVE_INFINITY), '—');
+
+  const sample = 1765454400; // 2025-12-11T12:00:00Z
+  assert.equal(formatUnixTimestamp(sample), new Date(sample * 1000).toLocaleString());
 });

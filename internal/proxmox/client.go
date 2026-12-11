@@ -265,6 +265,15 @@ func (c *Client) ClusterResources(ctx context.Context) ([]Resource, error) {
 	return env.Data, nil
 }
 
+// ClusterTasks queries GET /api2/json/cluster/tasks for recent and running cluster tasks.
+func (c *Client) ClusterTasks(ctx context.Context) ([]ClusterTask, error) {
+	var env apiEnvelope[[]ClusterTask]
+	if err := c.doRead(ctx, buildPath("cluster", "tasks"), nil, &env); err != nil {
+		return nil, err
+	}
+	return env.Data, nil
+}
+
 // GuestStatus queries GET /api2/json/nodes/{node}/{type}/{vmid}/status/current for a guest's status.
 func (c *Client) GuestStatus(ctx context.Context, node string, guestType GuestType, vmid int) (GuestStatus, error) {
 	if err := ValidateNode(node); err != nil {

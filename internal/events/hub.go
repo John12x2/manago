@@ -15,15 +15,22 @@ import (
 )
 
 const (
-	defaultMinPollInterval = 2 * time.Second
-	defaultMaxBackoff      = 30 * time.Second
-	defaultPollTimeout     = 15 * time.Second
-	unconfiguredErrMsg     = "Proxmox connection not configured"
+	defaultMinPollInterval  = 2 * time.Second
+	defaultMaxBackoff       = 30 * time.Second
+	defaultPollTimeout      = 15 * time.Second
+	defaultTaskPollInterval = 1 * time.Second
+	defaultTransientTTL     = 5 * time.Minute
+	unconfiguredErrMsg      = "Proxmox connection not configured"
 )
 
 // ResourceFetcher retrieves cluster resource summaries from Proxmox VE.
 type ResourceFetcher interface {
 	ClusterResources(ctx context.Context) ([]proxmox.Resource, error)
+}
+
+// TaskWaiter waits for an asynchronous Proxmox task UPID to finish.
+type TaskWaiter interface {
+	WaitTask(ctx context.Context, node, upid string, pollInterval time.Duration) (proxmox.TaskStatus, error)
 }
 
 // NodeSummary represents a normalized Proxmox node status entry in a Snapshot.
@@ -98,20 +105,51 @@ func withPollTimeout(d time.Duration) Option {
 	}
 }
 
+func withTaskPollInterval(d time.Duration) Option {
+	return func(h *Hub) {
+		if d > 0 {
+			h.taskPollInterval = d
+		}
+	}
+}
+
+type guestKey struct {
+	node      string
+	guestType proxmox.GuestType
+	vmid      int
+}
+
+func makeGuestKey(node string, guestType proxmox.GuestType, vmid int) guestKey {
+	return guestKey{node: node, guestType: guestType, vmid: vmid}
+}
+
+type transientOverride struct {
+	status    string
+	upid      string
+	expiresAt time.Time
+}
+
 // Hub polls Proxmox in a single background loop and fans out Snapshots to subscribers.
 type Hub struct {
-	fetcher         ResourceFetcher
-	pollInterval    time.Duration
-	minPollInterval time.Duration
-	maxBackoff      time.Duration
-	pollTimeout     time.Duration
-	logger          *slog.Logger
+	fetcher          ResourceFetcher
+	pollInterval     time.Duration
+	minPollInterval  time.Duration
+	maxBackoff       time.Duration
+	pollTimeout      time.Duration
+	taskPollInterval time.Duration
+	logger           *slog.Logger
 
 	mu          sync.RWMutex
 	snapshot    Snapshot
+	lastGuests  []GuestSummary
+	overrides   map[guestKey]transientOverride
 	subscribers map[uint64]chan Snapshot
 	nextSubID   uint64
+	runCtx      context.Context
+	stopping    bool
 
+	refreshCh chan struct{}
+	wg        sync.WaitGroup
 	startOnce sync.Once
 	done      chan struct{}
 }
@@ -124,13 +162,16 @@ func NewHub(fetcher ResourceFetcher, pollInterval time.Duration, readOnly bool, 
 	}
 
 	h := &Hub{
-		fetcher:         fetcher,
-		minPollInterval: defaultMinPollInterval,
-		maxBackoff:      defaultMaxBackoff,
-		pollTimeout:     defaultPollTimeout,
-		logger:          logger,
-		subscribers:     make(map[uint64]chan Snapshot),
-		done:            make(chan struct{}),
+		fetcher:          fetcher,
+		minPollInterval:  defaultMinPollInterval,
+		maxBackoff:       defaultMaxBackoff,
+		pollTimeout:      defaultPollTimeout,
+		taskPollInterval: defaultTaskPollInterval,
+		logger:           logger,
+		overrides:        make(map[guestKey]transientOverride),
+		subscribers:      make(map[uint64]chan Snapshot),
+		refreshCh:        make(chan struct{}, 1),
+		done:             make(chan struct{}),
 	}
 
 	for _, opt := range opts {
@@ -174,6 +215,9 @@ func (h *Hub) Start(ctx context.Context) {
 			close(h.done)
 			return
 		}
+		h.mu.Lock()
+		h.runCtx = ctx
+		h.mu.Unlock()
 		go h.run(ctx)
 	})
 }
@@ -181,6 +225,84 @@ func (h *Hub) Start(ctx context.Context) {
 // Done returns a channel that is closed when the hub's polling loop exits.
 func (h *Hub) Done() <-chan struct{} {
 	return h.done
+}
+
+// TriggerRefresh requests an immediate upstream poll without waiting for the next timer tick.
+func (h *Hub) TriggerRefresh() {
+	select {
+	case h.refreshCh <- struct{}{}:
+	default:
+	}
+}
+
+// TrackTask records a transient power transition ("starting"/"stopping") for a guest,
+// immediately broadcasts the updated snapshot, and watches the upstream task UPID if
+// the fetcher implements TaskWaiter.
+func (h *Hub) TrackTask(node string, guestType proxmox.GuestType, vmid int, action proxmox.PowerAction, upid string) {
+	transientStatus, ok := transientStatusForAction(action)
+	if !ok {
+		return
+	}
+
+	now := time.Now()
+	key := makeGuestKey(node, guestType, vmid)
+
+	var (
+		taskWaiter    TaskWaiter
+		waitParentCtx context.Context
+	)
+
+	h.mu.Lock()
+	h.overrides[key] = transientOverride{
+		status:    transientStatus,
+		upid:      upid,
+		expiresAt: now.Add(defaultTransientTTL),
+	}
+	next := cloneSnapshot(h.snapshot)
+	next.Guests = h.baseGuestsWithOverridesLocked(now)
+	h.broadcastLocked(next)
+
+	if waiter, implements := h.fetcher.(TaskWaiter); implements && upid != "" && !h.stopping && h.runCtx != nil && h.runCtx.Err() == nil {
+		h.wg.Add(1)
+		taskWaiter = waiter
+		waitParentCtx = h.runCtx
+	}
+	h.mu.Unlock()
+
+	if taskWaiter == nil {
+		return
+	}
+
+	go h.watchTask(waitParentCtx, taskWaiter, key, node, upid)
+}
+
+func (h *Hub) watchTask(parentCtx context.Context, waiter TaskWaiter, key guestKey, node, upid string) {
+	defer h.wg.Done()
+
+	waitCtx, cancel := context.WithTimeout(parentCtx, defaultTransientTTL)
+	defer cancel()
+
+	_, err := waiter.WaitTask(waitCtx, node, upid, h.taskPollInterval)
+	if parentCtx.Err() != nil {
+		return
+	}
+	if err != nil {
+		h.logger.Warn("proxmox task failed", "node", node, "vmid", key.vmid, "upid", upid, "reason", safeErrorMessage(err))
+	}
+
+	now := time.Now()
+	h.mu.Lock()
+	if ov, exists := h.overrides[key]; exists && ov.upid == upid {
+		delete(h.overrides, key)
+		if err != nil && h.lastGuests != nil {
+			next := cloneSnapshot(h.snapshot)
+			next.Guests = h.applyOverridesLocked(cloneGuests(h.lastGuests), now)
+			h.broadcastLocked(next)
+		}
+	}
+	h.mu.Unlock()
+
+	h.TriggerRefresh()
 }
 
 // Snapshot returns a deep copy of the latest cached Snapshot.
@@ -218,7 +340,13 @@ func (h *Hub) Subscribe() (<-chan Snapshot, func()) {
 }
 
 func (h *Hub) run(ctx context.Context) {
-	defer close(h.done)
+	defer func() {
+		h.mu.Lock()
+		h.stopping = true
+		h.mu.Unlock()
+		h.wg.Wait()
+		close(h.done)
+	}()
 
 	backoff := h.pollInterval
 	wasConnected := false
@@ -248,7 +376,7 @@ func (h *Hub) run(ctx context.Context) {
 		} else {
 			nodes, guests := normalizeResources(resources)
 			backoff = h.pollInterval
-			h.recordPollSuccess(nodes, guests, time.Now().UTC())
+			h.recordPollSuccess(nodes, guests, time.Now())
 			if !wasConnected {
 				h.logger.Info("proxmox poll connected", "nodes", len(nodes), "guests", len(guests))
 				wasConnected = true
@@ -258,18 +386,31 @@ func (h *Hub) run(ctx context.Context) {
 		timer := time.NewTimer(backoff)
 		select {
 		case <-ctx.Done():
-			timer.Stop()
+			stopTimer(timer)
 			return
+		case <-h.refreshCh:
+			stopTimer(timer)
 		case <-timer.C:
 		}
 	}
 }
 
-func (h *Hub) recordPollSuccess(nodes []NodeSummary, guests []GuestSummary, nowUTC time.Time) {
+func stopTimer(t *time.Timer) {
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+}
+
+func (h *Hub) recordPollSuccess(nodes []NodeSummary, guests []GuestSummary, now time.Time) {
+	nowUTC := now.UTC()
 	h.mu.Lock()
+	h.lastGuests = cloneGuests(guests)
 	next := Snapshot{
 		Nodes:               nodes,
-		Guests:              guests,
+		Guests:              h.applyOverridesLocked(guests, now),
 		Connected:           true,
 		Configured:          h.snapshot.Configured,
 		ReadOnly:            h.snapshot.ReadOnly,
@@ -282,12 +423,50 @@ func (h *Hub) recordPollSuccess(nodes []NodeSummary, guests []GuestSummary, nowU
 }
 
 func (h *Hub) recordPollError(safeMsg string) {
+	now := time.Now()
 	h.mu.Lock()
 	next := cloneSnapshot(h.snapshot)
+	next.Guests = h.baseGuestsWithOverridesLocked(now)
 	next.Connected = false
 	next.Error = safeMsg
 	h.broadcastLocked(next)
 	h.mu.Unlock()
+}
+
+func (h *Hub) baseGuestsWithOverridesLocked(now time.Time) []GuestSummary {
+	if h.lastGuests != nil {
+		return h.applyOverridesLocked(cloneGuests(h.lastGuests), now)
+	}
+	return h.applyOverridesLocked(cloneGuests(h.snapshot.Guests), now)
+}
+
+func (h *Hub) applyOverridesLocked(guests []GuestSummary, now time.Time) []GuestSummary {
+	for k, ov := range h.overrides {
+		if !ov.expiresAt.After(now) {
+			delete(h.overrides, k)
+		}
+	}
+	if len(h.overrides) == 0 {
+		return guests
+	}
+	for i := range guests {
+		k := makeGuestKey(guests[i].Node, proxmox.GuestType(guests[i].Type), guests[i].VMID)
+		if ov, ok := h.overrides[k]; ok {
+			guests[i].Status = ov.status
+		}
+	}
+	return guests
+}
+
+func transientStatusForAction(action proxmox.PowerAction) (string, bool) {
+	switch action {
+	case proxmox.ActionStart, proxmox.ActionReboot:
+		return "starting", true
+	case proxmox.ActionShutdown, proxmox.ActionStop:
+		return "stopping", true
+	default:
+		return "", false
+	}
 }
 
 func (h *Hub) broadcastLocked(next Snapshot) {
@@ -392,17 +571,22 @@ func safeErrorMessage(err error) string {
 	}
 }
 
-func cloneSnapshot(s Snapshot) Snapshot {
-	nodes := make([]NodeSummary, len(s.Nodes))
-	copy(nodes, s.Nodes)
-
-	guests := make([]GuestSummary, len(s.Guests))
-	for i, g := range s.Guests {
+func cloneGuests(src []GuestSummary) []GuestSummary {
+	guests := make([]GuestSummary, len(src))
+	for i, g := range src {
 		tags := make([]string, len(g.Tags))
 		copy(tags, g.Tags)
 		g.Tags = tags
 		guests[i] = g
 	}
+	return guests
+}
+
+func cloneSnapshot(s Snapshot) Snapshot {
+	nodes := make([]NodeSummary, len(s.Nodes))
+	copy(nodes, s.Nodes)
+
+	guests := cloneGuests(s.Guests)
 
 	var lastUpdated *time.Time
 	if s.LastUpdated != nil {

@@ -71,7 +71,7 @@ func run() int {
 		return 1
 	}
 
-	hub, err := buildHub(cfg.Proxmox, logger)
+	hub, client, err := buildHub(cfg.Proxmox, logger)
 	if err != nil {
 		logger.Error("failed to initialize Proxmox client", "error", err)
 		return 1
@@ -84,7 +84,11 @@ func run() int {
 	defer cancelHub()
 	hub.Start(hubCtx)
 
-	router := api.NewRouter(staticFS, version, hub, logger)
+	var controller api.ProxmoxController
+	if client != nil {
+		controller = client
+	}
+	router := api.NewRouter(staticFS, version, hub, controller, cfg.Proxmox.ReadOnly, logger)
 	srv := &http.Server{
 		Addr:              cfg.Server.Listen,
 		Handler:           router,
@@ -141,18 +145,18 @@ func isProxmoxConfigured(cfg config.ProxmoxConfig) bool {
 		strings.TrimSpace(cfg.TokenSecret.Raw()) != ""
 }
 
-func buildHub(cfg config.ProxmoxConfig, logger *slog.Logger) (*events.Hub, error) {
+func buildHub(cfg config.ProxmoxConfig, logger *slog.Logger) (*events.Hub, *proxmox.Client, error) {
 	if isProxmoxConfigured(cfg) {
 		client, err := proxmox.NewClient(cfg, proxmox.WithLogger(logger))
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return events.NewHub(client, time.Duration(cfg.PollInterval), cfg.ReadOnly, logger), nil
+		return events.NewHub(client, time.Duration(cfg.PollInterval), cfg.ReadOnly, logger), client, nil
 	}
 	if logger != nil {
 		logger.Info("Proxmox connection not configured; starting in unconfigured mode")
 	}
-	return events.NewHub(nil, time.Duration(cfg.PollInterval), cfg.ReadOnly, logger), nil
+	return events.NewHub(nil, time.Duration(cfg.PollInterval), cfg.ReadOnly, logger), nil, nil
 }
 
 func waitHubDone(hub *events.Hub, logger *slog.Logger) {

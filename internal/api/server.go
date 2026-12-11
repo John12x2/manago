@@ -3,22 +3,38 @@ package api
 
 import (
 	"bytes"
+	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"path"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 
 	"labdeck/internal/events"
+	"labdeck/internal/proxmox"
 )
 
-const contentSecurityPolicy = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; connect-src 'self'"
+const (
+	contentSecurityPolicy = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; connect-src 'self'"
+	maxJSONBodyBytes      = 64 << 10 // 64 KiB
+	maxBulkTargets        = 100
+	bulkConcurrency       = 5
+	maxTasksReturned      = 50
+	defaultTaskLogLimit   = 500
+	maxTaskLogLimit       = 5000
+)
 
 var defaultSSEKeepaliveInterval = 20 * time.Second
 
@@ -28,6 +44,19 @@ type EventsProvider interface {
 	Subscribe() (<-chan events.Snapshot, func())
 }
 
+// ProxmoxController executes power control and task inspection calls against Proxmox VE.
+type ProxmoxController interface {
+	PowerAction(ctx context.Context, node string, guestType proxmox.GuestType, vmid int, action proxmox.PowerAction) (string, error)
+	ClusterTasks(ctx context.Context) ([]proxmox.ClusterTask, error)
+	TaskStatus(ctx context.Context, node, upid string) (proxmox.TaskStatus, error)
+	TaskLog(ctx context.Context, node, upid string, start, limit int) ([]proxmox.TaskLogEntry, error)
+}
+
+// TaskTracker is optionally implemented by an EventsProvider to track transient power transitions.
+type TaskTracker interface {
+	TrackTask(node string, guestType proxmox.GuestType, vmid int, action proxmox.PowerAction, upid string)
+}
+
 type healthResponse struct {
 	Status  string `json:"status"`
 	Version string `json:"version"`
@@ -35,6 +64,64 @@ type healthResponse struct {
 
 type errorResponse struct {
 	Error string `json:"error"`
+}
+
+type powerActionRequest struct {
+	Action string `json:"action"`
+}
+
+type powerActionResponse struct {
+	UPID   string `json:"upid"`
+	Node   string `json:"node"`
+	Type   string `json:"type"`
+	VMID   int    `json:"vmid"`
+	Action string `json:"action"`
+}
+
+type bulkPowerTarget struct {
+	Node string `json:"node"`
+	Type string `json:"type"`
+	VMID int    `json:"vmid"`
+}
+
+type bulkPowerRequest struct {
+	Action  string            `json:"action"`
+	Targets []bulkPowerTarget `json:"targets"`
+}
+
+type bulkPowerResult struct {
+	Node  string `json:"node"`
+	Type  string `json:"type"`
+	VMID  int    `json:"vmid"`
+	OK    bool   `json:"ok"`
+	UPID  string `json:"upid,omitempty"`
+	Error string `json:"error,omitempty"`
+}
+
+type bulkPowerResponse struct {
+	Action  string            `json:"action"`
+	Results []bulkPowerResult `json:"results"`
+}
+
+// TaskItem represents a normalized Proxmox task entry returned by task endpoints.
+type TaskItem struct {
+	UPID       string `json:"upid"`
+	Node       string `json:"node"`
+	Type       string `json:"type"`
+	ID         string `json:"id"`
+	User       string `json:"user"`
+	Status     string `json:"status"`
+	ExitStatus string `json:"exit_status"`
+	StartTime  int64  `json:"start_time"`
+	EndTime    int64  `json:"end_time"`
+}
+
+type tasksResponse struct {
+	Tasks []TaskItem `json:"tasks"`
+}
+
+type taskLogResponse struct {
+	Lines []proxmox.TaskLogEntry `json:"lines"`
 }
 
 type statusResponseWriter struct {
@@ -63,16 +150,25 @@ func (w *statusResponseWriter) Unwrap() http.ResponseWriter {
 }
 
 // NewRouter builds the LabDeck HTTP router with security headers, request logging,
-// panic recovery, /healthz, /api/resources, /api/events, /api/* 404 JSON responses,
-// and the SPA static handler.
-func NewRouter(staticFS fs.FS, version string, provider EventsProvider, logger *slog.Logger) http.Handler {
-	return newRouterWithKeepalive(staticFS, version, provider, logger, defaultSSEKeepaliveInterval)
+// panic recovery, /healthz, /api/resources, /api/events, power/bulk/task endpoints,
+// /api/* 404 JSON responses, and the SPA static handler.
+func NewRouter(
+	staticFS fs.FS,
+	version string,
+	provider EventsProvider,
+	controller ProxmoxController,
+	readOnly bool,
+	logger *slog.Logger,
+) http.Handler {
+	return newRouterWithKeepalive(staticFS, version, provider, controller, readOnly, logger, defaultSSEKeepaliveInterval)
 }
 
 func newRouterWithKeepalive(
 	staticFS fs.FS,
 	version string,
 	provider EventsProvider,
+	controller ProxmoxController,
+	readOnly bool,
 	logger *slog.Logger,
 	keepaliveInterval time.Duration,
 ) http.Handler {
@@ -80,11 +176,12 @@ func newRouterWithKeepalive(
 		logger = slog.Default()
 	}
 	if provider == nil {
-		provider = events.NewHub(nil, 5*time.Second, true, logger)
+		provider = events.NewHub(nil, 5*time.Second, readOnly, logger)
 	}
 	if keepaliveInterval <= 0 {
 		keepaliveInterval = defaultSSEKeepaliveInterval
 	}
+	tracker, _ := provider.(TaskTracker)
 
 	r := chi.NewRouter()
 	r.Use(securityHeadersMiddleware)
@@ -94,6 +191,11 @@ func newRouterWithKeepalive(
 	r.Get("/healthz", healthzHandler(version))
 	r.Get("/api/resources", resourcesHandler(provider))
 	r.Get("/api/events", eventsHandler(provider, keepaliveInterval))
+	r.Post("/api/nodes/{node}/{type}/{vmid}/power", powerActionHandler(controller, tracker, readOnly, logger))
+	r.Post("/api/bulk/power", bulkPowerHandler(controller, tracker, readOnly, logger))
+	r.Get("/api/tasks", tasksHandler(controller))
+	r.Get("/api/nodes/{node}/tasks/{upid}/status", taskStatusHandler(controller))
+	r.Get("/api/nodes/{node}/tasks/{upid}/log", taskLogHandler(controller))
 	r.HandleFunc("/api", apiNotFoundHandler)
 	r.HandleFunc("/api/*", apiNotFoundHandler)
 	r.NotFound(spaHandler(staticFS))
@@ -239,6 +341,440 @@ func writeSSEPing(w http.ResponseWriter, rc *http.ResponseController) error {
 		return err
 	}
 	return nil
+}
+
+func powerActionHandler(
+	controller ProxmoxController,
+	tracker TaskTracker,
+	readOnly bool,
+	logger *slog.Logger,
+) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req powerActionRequest
+		if status, errMsg := decodeStrictJSON(w, r, &req); status != 0 {
+			writeJSON(w, status, errorResponse{Error: errMsg})
+			return
+		}
+
+		node := chi.URLParam(r, "node")
+		guestType := proxmox.GuestType(chi.URLParam(r, "type"))
+		rawVMID := chi.URLParam(r, "vmid")
+		action := proxmox.PowerAction(req.Action)
+
+		if err := proxmox.ValidateNode(node); err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		if err := proxmox.ValidateGuestType(guestType); err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		vmid, err := proxmox.ParseVMID(rawVMID)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		if err := proxmox.ValidatePowerAction(action); err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+
+		if readOnly {
+			logger.Info("audit",
+				"action", action,
+				"node", node,
+				"type", guestType,
+				"vmid", vmid,
+				"result", "blocked_read_only",
+			)
+			writeJSON(w, http.StatusForbidden, errorResponse{Error: "LabDeck is running in read-only mode"})
+			return
+		}
+		if controller == nil {
+			writeJSON(w, http.StatusServiceUnavailable, errorResponse{Error: "Proxmox connection not configured"})
+			return
+		}
+
+		upid, err := controller.PowerAction(r.Context(), node, guestType, vmid, action)
+		if err != nil {
+			status, safeMsg := mapProxmoxError(err)
+			logger.Info("audit",
+				"action", action,
+				"node", node,
+				"type", guestType,
+				"vmid", vmid,
+				"upid", upid,
+				"result", "error",
+			)
+			writeJSON(w, status, errorResponse{Error: safeMsg})
+			return
+		}
+
+		logger.Info("audit",
+			"action", action,
+			"node", node,
+			"type", guestType,
+			"vmid", vmid,
+			"upid", upid,
+			"result", "accepted",
+		)
+		if tracker != nil {
+			tracker.TrackTask(node, guestType, vmid, action, upid)
+		}
+
+		writeJSON(w, http.StatusAccepted, powerActionResponse{
+			UPID:   upid,
+			Node:   node,
+			Type:   string(guestType),
+			VMID:   vmid,
+			Action: string(action),
+		})
+	}
+}
+
+func bulkPowerHandler(
+	controller ProxmoxController,
+	tracker TaskTracker,
+	readOnly bool,
+	logger *slog.Logger,
+) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req bulkPowerRequest
+		if status, errMsg := decodeStrictJSON(w, r, &req); status != 0 {
+			writeJSON(w, status, errorResponse{Error: errMsg})
+			return
+		}
+
+		action := proxmox.PowerAction(req.Action)
+		if err := proxmox.ValidatePowerAction(action); err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		if len(req.Targets) == 0 || len(req.Targets) > maxBulkTargets {
+			writeJSON(w, http.StatusBadRequest, errorResponse{
+				Error: fmt.Sprintf("targets must contain between 1 and %d entries", maxBulkTargets),
+			})
+			return
+		}
+
+		for i, tgt := range req.Targets {
+			if err := proxmox.ValidateNode(tgt.Node); err != nil {
+				writeJSON(w, http.StatusBadRequest, errorResponse{Error: fmt.Sprintf("target[%d]: %s", i, err.Error())})
+				return
+			}
+			if err := proxmox.ValidateGuestType(proxmox.GuestType(tgt.Type)); err != nil {
+				writeJSON(w, http.StatusBadRequest, errorResponse{Error: fmt.Sprintf("target[%d]: %s", i, err.Error())})
+				return
+			}
+			if err := proxmox.ValidateVMID(tgt.VMID); err != nil {
+				writeJSON(w, http.StatusBadRequest, errorResponse{Error: fmt.Sprintf("target[%d]: %s", i, err.Error())})
+				return
+			}
+		}
+
+		if readOnly {
+			logger.Info("audit",
+				"action", action,
+				"targets", len(req.Targets),
+				"result", "blocked_read_only",
+			)
+			writeJSON(w, http.StatusForbidden, errorResponse{Error: "LabDeck is running in read-only mode"})
+			return
+		}
+		if controller == nil {
+			writeJSON(w, http.StatusServiceUnavailable, errorResponse{Error: "Proxmox connection not configured"})
+			return
+		}
+
+		results := make([]bulkPowerResult, len(req.Targets))
+		sem := make(chan struct{}, bulkConcurrency)
+		var wg sync.WaitGroup
+
+		for i, tgt := range req.Targets {
+			wg.Add(1)
+			go func(idx int, target bulkPowerTarget) {
+				defer wg.Done()
+
+				select {
+				case sem <- struct{}{}:
+				case <-r.Context().Done():
+					_, safeMsg := mapProxmoxError(r.Context().Err())
+					results[idx] = bulkPowerResult{
+						Node:  target.Node,
+						Type:  target.Type,
+						VMID:  target.VMID,
+						OK:    false,
+						Error: safeMsg,
+					}
+					return
+				}
+				defer func() { <-sem }()
+
+				guestType := proxmox.GuestType(target.Type)
+				upid, err := controller.PowerAction(r.Context(), target.Node, guestType, target.VMID, action)
+				if err != nil {
+					_, safeMsg := mapProxmoxError(err)
+					logger.Info("audit",
+						"action", action,
+						"node", target.Node,
+						"type", guestType,
+						"vmid", target.VMID,
+						"upid", upid,
+						"result", "error",
+					)
+					results[idx] = bulkPowerResult{
+						Node:  target.Node,
+						Type:  target.Type,
+						VMID:  target.VMID,
+						OK:    false,
+						Error: safeMsg,
+					}
+					return
+				}
+
+				logger.Info("audit",
+					"action", action,
+					"node", target.Node,
+					"type", guestType,
+					"vmid", target.VMID,
+					"upid", upid,
+					"result", "accepted",
+				)
+				if tracker != nil {
+					tracker.TrackTask(target.Node, guestType, target.VMID, action, upid)
+				}
+				results[idx] = bulkPowerResult{
+					Node: target.Node,
+					Type: target.Type,
+					VMID: target.VMID,
+					OK:   true,
+					UPID: upid,
+				}
+			}(i, tgt)
+		}
+		wg.Wait()
+
+		writeJSON(w, http.StatusOK, bulkPowerResponse{
+			Action:  string(action),
+			Results: results,
+		})
+	}
+}
+
+func tasksHandler(controller ProxmoxController) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if controller == nil {
+			writeJSON(w, http.StatusOK, tasksResponse{Tasks: []TaskItem{}})
+			return
+		}
+
+		tasks, err := controller.ClusterTasks(r.Context())
+		if err != nil {
+			status, safeMsg := mapProxmoxError(err)
+			writeJSON(w, status, errorResponse{Error: safeMsg})
+			return
+		}
+
+		items := make([]TaskItem, 0, len(tasks))
+		for _, t := range tasks {
+			status := "stopped"
+			exitStatus := t.Status
+			if t.EndTime == 0 && strings.TrimSpace(t.Status) == "" {
+				status = "running"
+				exitStatus = ""
+			}
+			items = append(items, TaskItem{
+				UPID:       t.UPID,
+				Node:       t.Node,
+				Type:       t.Type,
+				ID:         t.ID,
+				User:       t.User,
+				Status:     status,
+				ExitStatus: exitStatus,
+				StartTime:  t.StartTime,
+				EndTime:    t.EndTime,
+			})
+		}
+
+		slices.SortFunc(items, func(a, b TaskItem) int {
+			if c := cmp.Compare(b.StartTime, a.StartTime); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.UPID, b.UPID)
+		})
+
+		if len(items) > maxTasksReturned {
+			items = items[:maxTasksReturned]
+		}
+
+		writeJSON(w, http.StatusOK, tasksResponse{Tasks: items})
+	}
+}
+
+func taskStatusHandler(controller ProxmoxController) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		node, upid, errMsg := validateTaskPathParams(r)
+		if errMsg != "" {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: errMsg})
+			return
+		}
+		if controller == nil {
+			writeJSON(w, http.StatusServiceUnavailable, errorResponse{Error: "Proxmox connection not configured"})
+			return
+		}
+
+		st, err := controller.TaskStatus(r.Context(), node, upid)
+		if err != nil {
+			status, safeMsg := mapProxmoxError(err)
+			writeJSON(w, status, errorResponse{Error: safeMsg})
+			return
+		}
+
+		writeJSON(w, http.StatusOK, TaskItem{
+			UPID:       st.UPID,
+			Node:       st.Node,
+			Type:       st.Type,
+			ID:         st.ID,
+			User:       st.User,
+			Status:     st.Status,
+			ExitStatus: st.ExitStatus,
+			StartTime:  st.StartTime,
+		})
+	}
+}
+
+func taskLogHandler(controller ProxmoxController) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		node, upid, errMsg := validateTaskPathParams(r)
+		if errMsg != "" {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: errMsg})
+			return
+		}
+
+		start, limit, errMsg := parseTaskLogQuery(r)
+		if errMsg != "" {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: errMsg})
+			return
+		}
+		if controller == nil {
+			writeJSON(w, http.StatusServiceUnavailable, errorResponse{Error: "Proxmox connection not configured"})
+			return
+		}
+
+		lines, err := controller.TaskLog(r.Context(), node, upid, start, limit)
+		if err != nil {
+			status, safeMsg := mapProxmoxError(err)
+			writeJSON(w, status, errorResponse{Error: safeMsg})
+			return
+		}
+		if lines == nil {
+			lines = []proxmox.TaskLogEntry{}
+		}
+
+		writeJSON(w, http.StatusOK, taskLogResponse{Lines: lines})
+	}
+}
+
+func validateTaskPathParams(r *http.Request) (string, string, string) {
+	node := chi.URLParam(r, "node")
+	if err := proxmox.ValidateNode(node); err != nil {
+		return "", "", err.Error()
+	}
+
+	rawUPID := chi.URLParam(r, "upid")
+	upid, err := url.PathUnescape(rawUPID)
+	if err != nil {
+		return "", "", "invalid UPID encoding"
+	}
+	if err := proxmox.ValidateUPID(upid); err != nil {
+		return "", "", err.Error()
+	}
+
+	return node, upid, ""
+}
+
+func parseTaskLogQuery(r *http.Request) (int, int, string) {
+	q := r.URL.Query()
+
+	start := 0
+	if rawStart := q.Get("start"); rawStart != "" {
+		parsed, err := strconv.Atoi(rawStart)
+		if err != nil || parsed < 0 {
+			return 0, 0, "start must be a non-negative integer"
+		}
+		start = parsed
+	}
+
+	limit := defaultTaskLogLimit
+	if rawLimit := q.Get("limit"); rawLimit != "" {
+		parsed, err := strconv.Atoi(rawLimit)
+		if err != nil || parsed < 0 || parsed > maxTaskLogLimit {
+			return 0, 0, fmt.Sprintf("limit must be between 0 and %d", maxTaskLogLimit)
+		}
+		if parsed > 0 {
+			limit = parsed
+		}
+	}
+
+	return start, limit, ""
+}
+
+func decodeStrictJSON(w http.ResponseWriter, r *http.Request, dst any) (int, string) {
+	if r.Body == nil {
+		return http.StatusBadRequest, "invalid JSON request body"
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+
+	if err := dec.Decode(dst); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			return http.StatusRequestEntityTooLarge, "request body too large"
+		}
+		return http.StatusBadRequest, "invalid JSON request body"
+	}
+
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			return http.StatusRequestEntityTooLarge, "request body too large"
+		}
+		return http.StatusBadRequest, "invalid JSON request body"
+	}
+
+	return 0, ""
+}
+
+func mapProxmoxError(err error) (int, string) {
+	switch {
+	case errors.Is(err, proxmox.ErrReadOnly):
+		return http.StatusForbidden, "LabDeck is running in read-only mode"
+	case errors.Is(err, proxmox.ErrInvalidInput):
+		return http.StatusBadRequest, "invalid request parameters"
+	case errors.Is(err, proxmox.ErrUnauthorized):
+		return http.StatusBadGateway, "Proxmox API token authentication failed"
+	case errors.Is(err, proxmox.ErrForbidden):
+		return http.StatusForbidden, "Proxmox API token lacks required permissions"
+	case errors.Is(err, proxmox.ErrNotFound):
+		return http.StatusNotFound, "Proxmox resource not found"
+	case errors.Is(err, proxmox.ErrTLS):
+		return http.StatusBadGateway, "TLS verification failed for Proxmox host"
+	case errors.Is(err, proxmox.ErrUnreachable):
+		return http.StatusServiceUnavailable, "Unable to reach Proxmox host"
+	case errors.Is(err, proxmox.ErrUpstream):
+		return http.StatusBadGateway, "Proxmox API returned an unexpected error"
+	case errors.Is(err, context.DeadlineExceeded):
+		return http.StatusGatewayTimeout, "Proxmox request timed out"
+	case errors.Is(err, context.Canceled):
+		return http.StatusServiceUnavailable, "Request canceled"
+	default:
+		return http.StatusBadGateway, "Proxmox API request failed"
+	}
 }
 
 func apiNotFoundHandler(w http.ResponseWriter, _ *http.Request) {
