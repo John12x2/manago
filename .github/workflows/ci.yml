@@ -1,0 +1,233 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test-verify:
+    name: Build, Test, Security & Resource Budget
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "12.21.0"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: "web/pnpm-lock.yaml"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: "go.mod"
+          cache: true
+
+      - name: Install frontend dependencies
+        run: pnpm --dir web install --frozen-lockfile
+
+      - name: Type-check frontend
+        run: pnpm --dir web run check
+
+      - name: Build frontend
+        run: pnpm --dir web run build
+
+      - name: Check frontend gzipped bundle budget
+        shell: bash
+        run: |
+          set -euo pipefail
+          target_bytes=153600
+          limit_bytes=307200
+          total_bytes=0
+          file_count=0
+
+          while IFS= read -r -d '' file; do
+            gz_bytes=$(gzip -c "$file" | wc -c)
+            echo "  $file: ${gz_bytes} bytes (gzipped)"
+            total_bytes=$((total_bytes + gz_bytes))
+            file_count=$((file_count + 1))
+          done < <(find web/dist/assets -type f \( -name '*.js' -o -name '*.css' \) -print0)
+
+          if [ "$file_count" -eq 0 ]; then
+            echo "::error::No .js or .css assets found in web/dist/assets"
+            exit 1
+          fi
+
+          total_kb=$(awk "BEGIN { printf \"%.2f\", $total_bytes / 1024 }")
+          echo "Total frontend gzipped bundle: ${total_bytes} bytes (${total_kb} KB) [target < 150 KB, hard limit < 300 KB]"
+
+          if [ "$total_bytes" -gt "$limit_bytes" ]; then
+            echo "::error::Frontend gzipped bundle (${total_kb} KB) exceeds hard limit of 300 KB (${limit_bytes} bytes)"
+            exit 1
+          elif [ "$total_bytes" -gt "$target_bytes" ]; then
+            echo "::warning::Frontend gzipped bundle (${total_kb} KB) exceeds target of 150 KB (${target_bytes} bytes)"
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run Go tests with race detector
+        run: go test -race -count=1 ./...
+
+      - name: Build static Go binary
+        env:
+          CGO_ENABLED: "0"
+        run: go build -trimpath -ldflags="-s -w" -o labdeck ./cmd/labdeck
+
+      - name: Check binary size budget
+        shell: bash
+        run: |
+          set -euo pipefail
+          target_bytes=20971520
+          limit_bytes=41943040
+          bin_bytes=$(stat -c%s ./labdeck)
+          bin_mb=$(awk "BEGIN { printf \"%.2f\", $bin_bytes / (1024 * 1024) }")
+          echo "Static binary size: ${bin_bytes} bytes (${bin_mb} MB) [target < 20 MB, hard limit < 40 MB]"
+
+          if [ "$bin_bytes" -gt "$limit_bytes" ]; then
+            echo "::error::Binary size (${bin_mb} MB) exceeds hard limit of 40 MB (${limit_bytes} bytes)"
+            exit 1
+          elif [ "$bin_bytes" -gt "$target_bytes" ]; then
+            echo "::warning::Binary size (${bin_mb} MB) exceeds target of 20 MB (${target_bytes} bytes)"
+          fi
+
+      - name: Smoke test & idle RSS budget check
+        shell: bash
+        run: |
+          set -euo pipefail
+          smoke_dir="/tmp/labdeck-smoke"
+          rm -rf "$smoke_dir"
+          mkdir -p "$smoke_dir"
+          cp ./labdeck "$smoke_dir/labdeck"
+          chmod +x "$smoke_dir/labdeck"
+
+          pid=""
+          cleanup() {
+            if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+              kill -TERM "$pid" 2>/dev/null || true
+              wait "$pid" 2>/dev/null || true
+            fi
+            rm -rf "$smoke_dir"
+          }
+          trap cleanup EXIT
+
+          start_ms=$(date +%s%3N)
+          (
+            cd "$smoke_dir"
+            LABDECK_LISTEN="127.0.0.1:18080" ./labdeck >"$smoke_dir/labdeck.log" 2>&1
+          ) &
+          pid=$!
+
+          ready=0
+          health_body=""
+          for _ in $(seq 1 60); do
+            if ! kill -0 "$pid" 2>/dev/null; then
+              echo "::error::labdeck process exited unexpectedly during startup"
+              cat "$smoke_dir/labdeck.log" || true
+              exit 1
+            fi
+            status_code=$(curl -sS -o "$smoke_dir/healthz.json" -w "%{http_code}" "http://127.0.0.1:18080/healthz" || echo "000")
+            if [ "$status_code" = "200" ]; then
+              health_body=$(cat "$smoke_dir/healthz.json")
+              if echo "$health_body" | grep -q '"status":"ok"'; then
+                ready=1
+                break
+              fi
+            fi
+            sleep 0.05
+          done
+
+          cold_start_ms=$(( $(date +%s%3N) - start_ms ))
+          if [ "$ready" -ne 1 ]; then
+            echo "::error::/healthz did not return 200 with status:ok within 3s (last body: $health_body)"
+            cat "$smoke_dir/labdeck.log" || true
+            exit 1
+          fi
+          echo "Cold start: ${cold_start_ms} ms [target < 1000 ms, hard limit < 3000 ms]"
+          if [ "$cold_start_ms" -gt 3000 ]; then
+            echo "::error::Cold start (${cold_start_ms} ms) exceeded 3000 ms hard limit"
+            exit 1
+          elif [ "$cold_start_ms" -gt 1000 ]; then
+            echo "::warning::Cold start (${cold_start_ms} ms) exceeded 1000 ms target"
+          fi
+
+          root_status=$(curl -sS -o "$smoke_dir/index.html" -w "%{http_code}" "http://127.0.0.1:18080/")
+          if [ "$root_status" != "200" ]; then
+            echo "::error::GET / returned HTTP $root_status (expected 200)"
+            exit 1
+          fi
+          if ! grep -qiE '<html|LabDeck' "$smoke_dir/index.html"; then
+            echo "::error::GET / response does not contain <html or LabDeck"
+            exit 1
+          fi
+
+          sleep 1
+          rss_kb=$(awk '/^VmRSS:/ {print $2}' "/proc/$pid/status")
+          if [ -z "$rss_kb" ]; then
+            echo "::error::Failed to read VmRSS from /proc/$pid/status"
+            exit 1
+          fi
+          rss_mb=$(awk "BEGIN { printf \"%.2f\", $rss_kb / 1024 }")
+          echo "Idle VmRSS: ${rss_kb} KB (${rss_mb} MB) [target < 50 MB, hard limit < 128 MB]"
+
+          if [ "$rss_kb" -gt 131072 ]; then
+            echo "::error::Idle VmRSS (${rss_mb} MB) exceeds hard limit of 128 MB (131072 KB)"
+            exit 1
+          elif [ "$rss_kb" -gt 51200 ]; then
+            echo "::warning::Idle VmRSS (${rss_mb} MB) exceeds target of 50 MB (51200 KB)"
+          fi
+
+          kill -TERM "$pid"
+          wait "$pid"
+          exit_code=$?
+          pid=""
+          if [ "$exit_code" -ne 0 ]; then
+            echo "::error::labdeck did not exit cleanly on SIGTERM (exit code $exit_code)"
+            exit 1
+          fi
+          echo "Smoke test & idle RSS check passed (clean SIGTERM exit 0)"
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: latest
+
+      - name: Run govulncheck
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
+
+      - name: Run gosec
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          go install github.com/securego/gosec/v2/cmd/gosec@latest
+          gosec ./...
+
+      - name: Run gitleaks secret scan
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          go install github.com/zricethezav/gitleaks/v8@latest
+          if git rev-parse --verify HEAD >/dev/null 2>&1; then
+            gitleaks detect --source . --redact --verbose
+          fi
+          gitleaks detect --no-git --source . --redact --verbose

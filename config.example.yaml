@@ -1,0 +1,19 @@
+server:
+  listen: ":8080"
+  tls_cert: ""
+  tls_key: ""
+
+proxmox:
+  url: "https://pve.local:8006"
+  token_id: "labdeck@pve!readonly"
+  # Keep config.yaml file permissions at 0600, or set LABDECK_PROXMOX_TOKEN_SECRET in the environment.
+  token_secret: ""
+  read_only: true
+  poll_interval: "5s"
+  tls:
+    insecure_skip_verify: false
+    cert_fingerprint: ""
+    ca_cert_path: ""
+
+log:
+  level: "info"

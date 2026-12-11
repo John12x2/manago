@@ -1,0 +1,6 @@
+- Never send the Proxmox token to the browser or log it.
+- Never disable TLS verification by default.
+- Never commit secrets. config.yaml and .env stay in .gitignore.
+- No new dependencies without a stated reason and size impact.
+- Use the dev-only, read-only (PVEAuditor) Proxmox token or the mock server. Never use a write-capable production token in this workspace.
+- Run the security-review skill before marking any milestone done.

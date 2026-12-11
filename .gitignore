@@ -1,0 +1,21 @@
+# Local configuration and secrets
+config.yaml
+.env
+.env.*
+
+# Binaries
+/labdeck
+/labdeck.exe
+
+# Frontend dependencies and build artifacts
+web/node_modules/
+web/dist/*
+!web/dist/.gitkeep
+
+# Go test and coverage artifacts
+*.test
+coverage.out
+
+# OS files
+.DS_Store
+Thumbs.db
