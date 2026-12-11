@@ -6,6 +6,7 @@ config.yaml
 # Binaries
 /labdeck
 /labdeck.exe
+*.exe~
 
 # Frontend dependencies and build artifacts
 web/node_modules/

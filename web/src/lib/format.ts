@@ -1,0 +1,268 @@
+import type {
+  FilterState,
+  GuestSummary,
+  GuestTypeFilter,
+  SortDir,
+  SortField,
+  StatusFilter,
+  ViewMode,
+} from './types.ts';
+
+const BYTE_UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB'] as const;
+
+const GUEST_TYPES: readonly GuestTypeFilter[] = ['all', 'qemu', 'lxc'];
+const STATUS_FILTERS: readonly StatusFilter[] = ['all', 'running', 'stopped', 'paused'];
+const SORT_FIELDS: readonly SortField[] = ['name', 'vmid', 'cpu', 'ram'];
+const SORT_DIRS: readonly SortDir[] = ['asc', 'desc'];
+const VIEW_MODES: readonly ViewMode[] = ['cards', 'table'];
+
+function isAllowed<T extends string>(value: string | null, allowlist: readonly T[]): value is T {
+  return value !== null && (allowlist as readonly string[]).includes(value);
+}
+
+/** Formats a byte count using binary IEC units (B through TiB). */
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return '0 B';
+  }
+
+  let value = bytes;
+  let unitIndex = 0;
+
+  while (value >= 1024 && unitIndex < BYTE_UNITS.length - 1) {
+    value /= 1024;
+    unitIndex += 1;
+  }
+
+  if (unitIndex === 0) {
+    return `${Math.round(value)} B`;
+  }
+
+  const fixed = value >= 100 ? value.toFixed(0) : value.toFixed(1);
+  return `${fixed.replace(/\.0$/, '')} ${BYTE_UNITS[unitIndex]}`;
+}
+
+/** Formats a 0..1 ratio as a percentage string with one decimal place. */
+export function formatPercent(ratio: number): string {
+  if (!Number.isFinite(ratio) || ratio <= 0) {
+    return '0.0%';
+  }
+  return `${(ratio * 100).toFixed(1)}%`;
+}
+
+/** Formats an uptime duration in seconds, returning an em dash when stopped or zero. */
+export function formatUptime(seconds: number, status?: string): string {
+  if (status === 'stopped' || !Number.isFinite(seconds) || seconds <= 0) {
+    return '—';
+  }
+
+  const total = Math.floor(seconds);
+  if (total <= 0) {
+    return '—';
+  }
+
+  const days = Math.floor(total / 86400);
+  const hours = Math.floor((total % 86400) / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+
+  if (days > 0) {
+    return `${days}d ${hours}h`;
+  }
+  if (hours > 0) {
+    return `${hours}h ${minutes}m`;
+  }
+  if (minutes > 0) {
+    return `${minutes}m ${secs}s`;
+  }
+  return `${secs}s`;
+}
+
+/** Formats an ISO timestamp as a human-readable relative time string. */
+export function formatRelativeTime(iso: string | null, nowMs?: number): string {
+  if (!iso) {
+    return 'never';
+  }
+
+  const thenMs = Date.parse(iso);
+  if (Number.isNaN(thenMs)) {
+    return 'never';
+  }
+
+  const refMs = nowMs ?? Date.now();
+  const diffSec = Math.max(0, Math.floor((refMs - thenMs) / 1000));
+
+  if (diffSec < 5) {
+    return 'just now';
+  }
+  if (diffSec < 60) {
+    return `${diffSec}s ago`;
+  }
+
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) {
+    return `${diffMin}m ago`;
+  }
+
+  const diffHour = Math.floor(diffMin / 60);
+  if (diffHour < 24) {
+    return `${diffHour}h ago`;
+  }
+
+  const diffDay = Math.floor(diffHour / 24);
+  return `${diffDay}d ago`;
+}
+
+/** Returns a fresh default filter/sort/view state. */
+export function defaultFilterState(): FilterState {
+  return {
+    q: '',
+    type: 'all',
+    status: 'all',
+    tag: '',
+    sort: 'vmid',
+    dir: 'asc',
+    view: 'cards',
+  };
+}
+
+/** Parses URL query parameters into a validated FilterState with safe defaults. */
+export function parseFilterState(search: string): FilterState {
+  const defaults = defaultFilterState();
+  const params = new URLSearchParams(search);
+
+  const q = params.get('q') ?? defaults.q;
+  const rawType = params.get('type');
+  const rawStatus = params.get('status');
+  const tag = params.get('tag') ?? defaults.tag;
+  const rawSort = params.get('sort');
+  const rawDir = params.get('dir');
+  const rawView = params.get('view');
+
+  return {
+    q,
+    type: isAllowed(rawType, GUEST_TYPES) ? rawType : defaults.type,
+    status: isAllowed(rawStatus, STATUS_FILTERS) ? rawStatus : defaults.status,
+    tag,
+    sort: isAllowed(rawSort, SORT_FIELDS) ? rawSort : defaults.sort,
+    dir: isAllowed(rawDir, SORT_DIRS) ? rawDir : defaults.dir,
+    view: isAllowed(rawView, VIEW_MODES) ? rawView : defaults.view,
+  };
+}
+
+/** Serializes a FilterState into a URL query string, omitting default values. */
+export function serializeFilterState(state: FilterState): string {
+  const defaults = defaultFilterState();
+  const params = new URLSearchParams();
+
+  if (state.q !== defaults.q) {
+    params.set('q', state.q);
+  }
+  if (state.type !== defaults.type) {
+    params.set('type', state.type);
+  }
+  if (state.status !== defaults.status) {
+    params.set('status', state.status);
+  }
+  if (state.tag !== defaults.tag) {
+    params.set('tag', state.tag);
+  }
+  if (state.sort !== defaults.sort) {
+    params.set('sort', state.sort);
+  }
+  if (state.dir !== defaults.dir) {
+    params.set('dir', state.dir);
+  }
+  if (state.view !== defaults.view) {
+    params.set('view', state.view);
+  }
+
+  const query = params.toString();
+  return query ? `?${query}` : '';
+}
+
+/** Returns true when any search or filter criterion is active. */
+export function hasActiveFilters(state: FilterState): boolean {
+  return (
+    state.q.trim() !== '' ||
+    state.type !== 'all' ||
+    state.status !== 'all' ||
+    state.tag !== ''
+  );
+}
+
+/** Collects a deduplicated, sorted list of tags across all guests. */
+export function collectTags(guests: GuestSummary[]): string[] {
+  const unique = new Set<string>();
+  for (const guest of guests) {
+    for (const tag of guest.tags) {
+      if (tag !== '') {
+        unique.add(tag);
+      }
+    }
+  }
+  return Array.from(unique).sort(
+    (a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }) || a.localeCompare(b),
+  );
+}
+
+function ramRatio(guest: GuestSummary): number {
+  return guest.max_mem > 0 ? guest.mem / guest.max_mem : 0;
+}
+
+/** Filters and sorts guests client-side without mutating the input array. */
+export function filterAndSortGuests(guests: GuestSummary[], state: FilterState): GuestSummary[] {
+  const needle = state.q.trim().toLowerCase();
+
+  const filtered = guests.filter((guest) => {
+    if (state.type !== 'all' && guest.type !== state.type) {
+      return false;
+    }
+    if (state.status !== 'all' && guest.status !== state.status) {
+      return false;
+    }
+    if (state.tag !== '' && !guest.tags.includes(state.tag)) {
+      return false;
+    }
+    if (needle !== '') {
+      const matchesName = guest.name.toLowerCase().includes(needle);
+      const matchesVmid = String(guest.vmid).includes(needle);
+      const matchesNode = guest.node.toLowerCase().includes(needle);
+      const matchesTag = guest.tags.some((t) => t.toLowerCase().includes(needle));
+      if (!matchesName && !matchesVmid && !matchesNode && !matchesTag) {
+        return false;
+      }
+    }
+    return true;
+  });
+
+  const dirMultiplier = state.dir === 'desc' ? -1 : 1;
+
+  return filtered.sort((a, b) => {
+    let cmp = 0;
+
+    switch (state.sort) {
+      case 'name':
+        cmp = a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+        break;
+      case 'vmid':
+        cmp = a.vmid - b.vmid;
+        break;
+      case 'cpu':
+        cmp = a.cpu - b.cpu;
+        break;
+      case 'ram':
+        cmp = ramRatio(a) - ramRatio(b);
+        if (cmp === 0) {
+          cmp = a.mem - b.mem;
+        }
+        break;
+    }
+
+    const ordered = cmp * dirMultiplier;
+    if (ordered !== 0) {
+      return ordered;
+    }
+    return a.vmid - b.vmid;
+  });
+}

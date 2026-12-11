@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"labdeck/internal/config"
 )
@@ -184,4 +185,51 @@ func TestRunSmokeTestForbidden(t *testing.T) {
 	if strings.Contains(stdout.String(), testTokenSecret) || strings.Contains(errOut, testTokenSecret) {
 		t.Fatal("output leaked token secret")
 	}
+}
+
+func TestBuildHub(t *testing.T) {
+	t.Run("unconfigured starts cleanly with Configured=false", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+
+		hub, err := buildHub(config.ProxmoxConfig{
+			PollInterval: config.Duration(5 * time.Second),
+			ReadOnly:     true,
+		}, logger)
+		if err != nil {
+			t.Fatalf("buildHub unconfigured error: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		hub.Start(ctx)
+
+		select {
+		case <-hub.Done():
+		case <-time.After(time.Second):
+			t.Fatal("unconfigured hub Done() did not close immediately")
+		}
+
+		snap := hub.Snapshot()
+		if snap.Configured || snap.Connected {
+			t.Fatalf("expected Configured=false, Connected=false, got %+v", snap)
+		}
+		if !strings.Contains(logBuf.String(), "unconfigured mode") {
+			t.Fatalf("expected unconfigured mode log, got %q", logBuf.String())
+		}
+	})
+
+	t.Run("partially configured fails without leaking secret", func(t *testing.T) {
+		cfg := config.ProxmoxConfig{
+			TokenID:     testTokenID,
+			TokenSecret: config.Secret(testTokenSecret),
+		}
+		_, err := buildHub(cfg, discardLogger())
+		if err == nil {
+			t.Fatal("expected error when proxmox.url is missing")
+		}
+		if strings.Contains(err.Error(), testTokenSecret) {
+			t.Fatal("error leaked token secret")
+		}
+	})
 }

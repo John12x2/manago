@@ -1,15 +1,21 @@
 package api
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
+	"time"
+
+	"labdeck/internal/events"
 )
 
 func testStaticFS() fstest.MapFS {
@@ -39,7 +45,7 @@ func assertSecurityHeaders(t *testing.T, h http.Header) {
 func TestRouterHealthz(t *testing.T) {
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
-	handler := NewRouter(testStaticFS(), "0.1.0-test", logger)
+	handler := NewRouter(testStaticFS(), "0.1.0-test", nil, logger)
 
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	req.Header.Set("Authorization", "Bearer super-secret-token")
@@ -79,7 +85,7 @@ func TestRouterHealthz(t *testing.T) {
 
 func TestRouterStaticAndSPA(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	handler := NewRouter(testStaticFS(), "0.1.0-test", logger)
+	handler := NewRouter(testStaticFS(), "0.1.0-test", nil, logger)
 
 	tests := []struct {
 		name         string
@@ -175,7 +181,7 @@ func TestRouterStaticAndSPA(t *testing.T) {
 
 func TestRouterAPINotFound(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	handler := NewRouter(testStaticFS(), "0.1.0-test", logger)
+	handler := NewRouter(testStaticFS(), "0.1.0-test", nil, logger)
 
 	for _, target := range []string{"/api", "/api/unknown"} {
 		req := httptest.NewRequest(http.MethodGet, target, nil)
@@ -205,7 +211,7 @@ func TestRouterAPINotFound(t *testing.T) {
 
 func TestRouterMissingIndexReturns404(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	handler := NewRouter(fstest.MapFS{}, "0.1.0-test", logger)
+	handler := NewRouter(fstest.MapFS{}, "0.1.0-test", nil, logger)
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	rec := httptest.NewRecorder()
@@ -246,4 +252,408 @@ func TestPanicRecoveryMiddleware(t *testing.T) {
 	if payload.Error != "internal server error" {
 		t.Fatalf("error = %q, want %q", payload.Error, "internal server error")
 	}
+}
+
+type mockEventsProvider struct {
+	mu          sync.RWMutex
+	snapshot    events.Snapshot
+	subscribers map[uint64]chan events.Snapshot
+	nextID      uint64
+}
+
+func newMockEventsProvider(initial events.Snapshot) *mockEventsProvider {
+	return &mockEventsProvider{
+		snapshot:    initial,
+		subscribers: make(map[uint64]chan events.Snapshot),
+	}
+}
+
+func (m *mockEventsProvider) Snapshot() events.Snapshot {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return copySnapshot(m.snapshot)
+}
+
+func (m *mockEventsProvider) Subscribe() (<-chan events.Snapshot, func()) {
+	ch := make(chan events.Snapshot, 1)
+
+	m.mu.Lock()
+	id := m.nextID
+	m.nextID++
+	m.subscribers[id] = ch
+	m.mu.Unlock()
+
+	var once sync.Once
+	unsubscribe := func() {
+		once.Do(func() {
+			m.mu.Lock()
+			if existing, ok := m.subscribers[id]; ok {
+				delete(m.subscribers, id)
+				close(existing)
+			}
+			m.mu.Unlock()
+		})
+	}
+	return ch, unsubscribe
+}
+
+func (m *mockEventsProvider) Push(next events.Snapshot) {
+	m.mu.Lock()
+	m.snapshot = copySnapshot(next)
+	for _, ch := range m.subscribers {
+		select {
+		case <-ch:
+		default:
+		}
+		ch <- copySnapshot(next)
+	}
+	m.mu.Unlock()
+}
+
+func (m *mockEventsProvider) SubscriberCount() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.subscribers)
+}
+
+func copySnapshot(s events.Snapshot) events.Snapshot {
+	nodes := make([]events.NodeSummary, len(s.Nodes))
+	copy(nodes, s.Nodes)
+
+	guests := make([]events.GuestSummary, len(s.Guests))
+	for i, g := range s.Guests {
+		tags := make([]string, len(g.Tags))
+		copy(tags, g.Tags)
+		g.Tags = tags
+		guests[i] = g
+	}
+
+	var lastUpdated *time.Time
+	if s.LastUpdated != nil {
+		t := *s.LastUpdated
+		lastUpdated = &t
+	}
+
+	return events.Snapshot{
+		Nodes:               nodes,
+		Guests:              guests,
+		Connected:           s.Connected,
+		Configured:          s.Configured,
+		ReadOnly:            s.ReadOnly,
+		PollIntervalSeconds: s.PollIntervalSeconds,
+		LastUpdated:         lastUpdated,
+		Error:               s.Error,
+	}
+}
+
+func TestRouterAPIResources(t *testing.T) {
+	t.Run("nil provider falls back to unconfigured snapshot", func(t *testing.T) {
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, logger)
+
+		req := httptest.NewRequest(http.MethodGet, "/api/resources", nil)
+		req.Header.Set("Authorization", "PVEAPIToken=user@pve!tok=super-secret-value")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/resources status = %d, want %d", rec.Code, http.StatusOK)
+		}
+		assertSecurityHeaders(t, rec.Header())
+
+		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("Cache-Control = %q, want %q", got, "no-store")
+		}
+		if got := rec.Header().Get("Content-Type"); got != "application/json; charset=utf-8" {
+			t.Fatalf("Content-Type = %q, want %q", got, "application/json; charset=utf-8")
+		}
+		if strings.Contains(rec.Body.String(), "super-secret-value") {
+			t.Fatal("response body leaked token secret")
+		}
+
+		var snap events.Snapshot
+		if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil {
+			t.Fatalf("decode /api/resources JSON: %v", err)
+		}
+		if snap.Configured {
+			t.Fatal("expected Configured=false for nil provider")
+		}
+		if snap.Connected {
+			t.Fatal("expected Connected=false for nil provider")
+		}
+		if !snap.ReadOnly {
+			t.Fatal("expected ReadOnly=true for fallback provider")
+		}
+		if snap.Nodes == nil || len(snap.Nodes) != 0 {
+			t.Fatalf("expected non-nil empty nodes slice, got %#v", snap.Nodes)
+		}
+		if snap.Guests == nil || len(snap.Guests) != 0 {
+			t.Fatalf("expected non-nil empty guests slice, got %#v", snap.Guests)
+		}
+		if snap.Error == "" {
+			t.Fatal("expected descriptive error message in unconfigured snapshot")
+		}
+	})
+
+	t.Run("configured provider returns snapshot JSON without secrets", func(t *testing.T) {
+		now := time.Date(2026, 12, 11, 4, 0, 0, 0, time.UTC)
+		provider := newMockEventsProvider(events.Snapshot{
+			Nodes: []events.NodeSummary{
+				{Node: "pve", Status: "online", CPU: 0.25, MaxCPU: 8},
+			},
+			Guests: []events.GuestSummary{
+				{ID: "qemu/100", VMID: 100, Node: "pve", Type: "qemu", Name: "web-01", Status: "running", Tags: []string{"prod"}},
+			},
+			Connected:           true,
+			Configured:          true,
+			ReadOnly:            true,
+			PollIntervalSeconds: 5,
+			LastUpdated:         &now,
+		})
+
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		handler := NewRouter(testStaticFS(), "0.1.0-test", provider, logger)
+
+		req := httptest.NewRequest(http.MethodGet, "/api/resources", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/resources status = %d, want %d", rec.Code, http.StatusOK)
+		}
+		assertSecurityHeaders(t, rec.Header())
+
+		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("Cache-Control = %q, want %q", got, "no-store")
+		}
+		if strings.Contains(rec.Body.String(), "token_secret") || strings.Contains(rec.Body.String(), "PVEAPIToken") {
+			t.Fatalf("unexpected credential field in snapshot JSON: %s", rec.Body.String())
+		}
+
+		var snap events.Snapshot
+		if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil {
+			t.Fatalf("decode /api/resources JSON: %v", err)
+		}
+		if !snap.Connected || !snap.Configured || len(snap.Nodes) != 1 || len(snap.Guests) != 1 {
+			t.Fatalf("unexpected snapshot: %+v", snap)
+		}
+		if snap.Guests[0].VMID != 100 || snap.Guests[0].Name != "web-01" {
+			t.Fatalf("unexpected guest summary: %+v", snap.Guests[0])
+		}
+	})
+}
+
+type sseFrame struct {
+	kind string
+	snap events.Snapshot
+}
+
+type sseClient struct {
+	resp   *http.Response
+	cancel context.CancelFunc
+	frames chan sseFrame
+	done   chan struct{}
+}
+
+func connectSSEClient(t *testing.T, url string) *sseClient {
+	t.Helper()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		cancel()
+		t.Fatalf("new SSE request: %v", err)
+	}
+
+	httpClient := &http.Client{}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		cancel()
+		t.Fatalf("connect SSE: %v", err)
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		cancel()
+		t.Fatalf("SSE status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
+		_ = resp.Body.Close()
+		cancel()
+		t.Fatalf("SSE Content-Type = %q, want text/event-stream", ct)
+	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-cache" {
+		_ = resp.Body.Close()
+		cancel()
+		t.Fatalf("SSE Cache-Control = %q, want %q", cc, "no-cache")
+	}
+
+	client := &sseClient{
+		resp:   resp,
+		cancel: cancel,
+		frames: make(chan sseFrame, 16),
+		done:   make(chan struct{}),
+	}
+
+	go func() {
+		defer close(client.done)
+		defer close(client.frames)
+
+		scanner := bufio.NewScanner(resp.Body)
+		var eventName string
+		var dataLine string
+		isPing := false
+
+		for scanner.Scan() {
+			line := scanner.Text()
+			switch {
+			case line == "":
+				if isPing {
+					select {
+					case client.frames <- sseFrame{kind: "ping"}:
+					case <-ctx.Done():
+						return
+					}
+				} else if eventName == "snapshot" && dataLine != "" {
+					var snap events.Snapshot
+					if err := json.Unmarshal([]byte(dataLine), &snap); err == nil {
+						select {
+						case client.frames <- sseFrame{kind: "snapshot", snap: snap}:
+						case <-ctx.Done():
+							return
+						}
+					}
+				}
+				eventName = ""
+				dataLine = ""
+				isPing = false
+			case line == ": ping":
+				isPing = true
+			case strings.HasPrefix(line, "event: "):
+				eventName = strings.TrimPrefix(line, "event: ")
+			case strings.HasPrefix(line, "data: "):
+				dataLine = strings.TrimPrefix(line, "data: ")
+			}
+		}
+	}()
+
+	return client
+}
+
+func (c *sseClient) close() {
+	c.cancel()
+	_ = c.resp.Body.Close()
+	<-c.done
+}
+
+func waitForSSESnapshot(t *testing.T, c *sseClient, match func(events.Snapshot) bool) events.Snapshot {
+	t.Helper()
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+
+	for {
+		select {
+		case frame, ok := <-c.frames:
+			if !ok {
+				t.Fatal("SSE stream closed while waiting for snapshot")
+			}
+			if frame.kind == "snapshot" && match(frame.snap) {
+				return frame.snap
+			}
+		case <-timer.C:
+			t.Fatal("timed out waiting for matching SSE snapshot")
+		}
+	}
+}
+
+func waitForSSEPing(t *testing.T, c *sseClient) {
+	t.Helper()
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+
+	for {
+		select {
+		case frame, ok := <-c.frames:
+			if !ok {
+				t.Fatal("SSE stream closed while waiting for keepalive ping")
+			}
+			if frame.kind == "ping" {
+				return
+			}
+		case <-timer.C:
+			t.Fatal("timed out waiting for SSE keepalive ping")
+		}
+	}
+}
+
+func TestRouterAPIEventsSSE(t *testing.T) {
+	initial := events.Snapshot{
+		Nodes: []events.NodeSummary{
+			{Node: "pve", Status: "online"},
+		},
+		Guests: []events.GuestSummary{
+			{ID: "qemu/100", VMID: 100, Node: "pve", Type: "qemu", Name: "initial-vm", Status: "running", Tags: []string{}},
+		},
+		Connected:           true,
+		Configured:          true,
+		ReadOnly:            true,
+		PollIntervalSeconds: 5,
+	}
+
+	provider := newMockEventsProvider(initial)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	router := newRouterWithKeepalive(testStaticFS(), "0.1.0-test", provider, logger, 25*time.Millisecond)
+
+	srv := httptest.NewServer(router)
+	defer srv.Close()
+
+	c1 := connectSSEClient(t, srv.URL+"/api/events")
+	defer c1.close()
+	c2 := connectSSEClient(t, srv.URL+"/api/events")
+	defer c2.close()
+
+	hasVMID := func(vmid int) func(events.Snapshot) bool {
+		return func(s events.Snapshot) bool {
+			return len(s.Guests) == 1 && s.Guests[0].VMID == vmid
+		}
+	}
+
+	waitForSSESnapshot(t, c1, hasVMID(100))
+	waitForSSESnapshot(t, c2, hasVMID(100))
+
+	if got := provider.SubscriberCount(); got != 2 {
+		t.Fatalf("active subscribers = %d, want 2", got)
+	}
+
+	updated := events.Snapshot{
+		Nodes: []events.NodeSummary{
+			{Node: "pve", Status: "online"},
+		},
+		Guests: []events.GuestSummary{
+			{ID: "qemu/101", VMID: 101, Node: "pve", Type: "qemu", Name: "updated-vm", Status: "running", Tags: []string{}},
+		},
+		Connected:           true,
+		Configured:          true,
+		ReadOnly:            true,
+		PollIntervalSeconds: 5,
+	}
+	provider.Push(updated)
+
+	waitForSSESnapshot(t, c1, hasVMID(101))
+	waitForSSESnapshot(t, c2, hasVMID(101))
+
+	waitForSSEPing(t, c1)
+	waitForSSEPing(t, c2)
+
+	c1.close()
+	c2.close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if provider.SubscriberCount() == 0 {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("active subscribers after disconnect = %d, want 0", provider.SubscriberCount())
 }

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -20,6 +21,7 @@ import (
 
 	"labdeck/internal/api"
 	"labdeck/internal/config"
+	"labdeck/internal/events"
 	"labdeck/internal/proxmox"
 	"labdeck/web"
 )
@@ -69,16 +71,27 @@ func run() int {
 		return 1
 	}
 
-	router := api.NewRouter(staticFS, version, logger)
-	srv := &http.Server{
-		Addr:              cfg.Server.Listen,
-		Handler:           router,
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       60 * time.Second,
+	hub, err := buildHub(cfg.Proxmox, logger)
+	if err != nil {
+		logger.Error("failed to initialize Proxmox client", "error", err)
+		return 1
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	hubCtx, cancelHub := context.WithCancel(ctx)
+	defer cancelHub()
+	hub.Start(hubCtx)
+
+	router := api.NewRouter(staticFS, version, hub, logger)
+	srv := &http.Server{
+		Addr:              cfg.Server.Listen,
+		Handler:           router,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -98,6 +111,8 @@ func run() int {
 
 	select {
 	case serveErr, ok := <-errCh:
+		cancelHub()
+		waitHubDone(hub, logger)
 		if ok && serveErr != nil {
 			logger.Error("server exited with error", "error", serveErr)
 			return 1
@@ -109,10 +124,49 @@ func run() int {
 		defer cancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			logger.Error("graceful shutdown failed", "error", err)
+			cancelHub()
+			waitHubDone(hub, logger)
 			return 1
 		}
+		cancelHub()
+		waitHubDone(hub, logger)
 		logger.Info("server stopped cleanly")
 		return 0
+	}
+}
+
+func isProxmoxConfigured(cfg config.ProxmoxConfig) bool {
+	return strings.TrimSpace(cfg.URL) != "" ||
+		strings.TrimSpace(cfg.TokenID) != "" ||
+		strings.TrimSpace(cfg.TokenSecret.Raw()) != ""
+}
+
+func buildHub(cfg config.ProxmoxConfig, logger *slog.Logger) (*events.Hub, error) {
+	if isProxmoxConfigured(cfg) {
+		client, err := proxmox.NewClient(cfg, proxmox.WithLogger(logger))
+		if err != nil {
+			return nil, err
+		}
+		return events.NewHub(client, time.Duration(cfg.PollInterval), cfg.ReadOnly, logger), nil
+	}
+	if logger != nil {
+		logger.Info("Proxmox connection not configured; starting in unconfigured mode")
+	}
+	return events.NewHub(nil, time.Duration(cfg.PollInterval), cfg.ReadOnly, logger), nil
+}
+
+func waitHubDone(hub *events.Hub, logger *slog.Logger) {
+	if hub == nil {
+		return
+	}
+	waitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	select {
+	case <-hub.Done():
+	case <-waitCtx.Done():
+		if logger != nil {
+			logger.Warn("timed out waiting for polling hub to stop")
+		}
 	}
 }
 

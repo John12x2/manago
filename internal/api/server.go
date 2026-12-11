@@ -4,6 +4,7 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
@@ -13,9 +14,19 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+
+	"labdeck/internal/events"
 )
 
 const contentSecurityPolicy = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; connect-src 'self'"
+
+var defaultSSEKeepaliveInterval = 20 * time.Second
+
+// EventsProvider supplies current Proxmox cluster snapshots and live snapshot updates.
+type EventsProvider interface {
+	Snapshot() events.Snapshot
+	Subscribe() (<-chan events.Snapshot, func())
+}
 
 type healthResponse struct {
 	Status  string `json:"status"`
@@ -52,10 +63,27 @@ func (w *statusResponseWriter) Unwrap() http.ResponseWriter {
 }
 
 // NewRouter builds the LabDeck HTTP router with security headers, request logging,
-// panic recovery, /healthz, /api/* 404 JSON responses, and the SPA static handler.
-func NewRouter(staticFS fs.FS, version string, logger *slog.Logger) http.Handler {
+// panic recovery, /healthz, /api/resources, /api/events, /api/* 404 JSON responses,
+// and the SPA static handler.
+func NewRouter(staticFS fs.FS, version string, provider EventsProvider, logger *slog.Logger) http.Handler {
+	return newRouterWithKeepalive(staticFS, version, provider, logger, defaultSSEKeepaliveInterval)
+}
+
+func newRouterWithKeepalive(
+	staticFS fs.FS,
+	version string,
+	provider EventsProvider,
+	logger *slog.Logger,
+	keepaliveInterval time.Duration,
+) http.Handler {
 	if logger == nil {
 		logger = slog.Default()
+	}
+	if provider == nil {
+		provider = events.NewHub(nil, 5*time.Second, true, logger)
+	}
+	if keepaliveInterval <= 0 {
+		keepaliveInterval = defaultSSEKeepaliveInterval
 	}
 
 	r := chi.NewRouter()
@@ -64,6 +92,8 @@ func NewRouter(staticFS fs.FS, version string, logger *slog.Logger) http.Handler
 	r.Use(panicRecoveryMiddleware(logger))
 
 	r.Get("/healthz", healthzHandler(version))
+	r.Get("/api/resources", resourcesHandler(provider))
+	r.Get("/api/events", eventsHandler(provider, keepaliveInterval))
 	r.HandleFunc("/api", apiNotFoundHandler)
 	r.HandleFunc("/api/*", apiNotFoundHandler)
 	r.NotFound(spaHandler(staticFS))
@@ -128,6 +158,87 @@ func healthzHandler(version string) http.HandlerFunc {
 			Version: version,
 		})
 	}
+}
+
+func resourcesHandler(provider EventsProvider) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, provider.Snapshot())
+	}
+}
+
+func eventsHandler(provider EventsProvider, keepaliveInterval time.Duration) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Content-Type", "text/event-stream; charset=utf-8")
+		h.Set("Cache-Control", "no-cache")
+		h.Set("Connection", "keep-alive")
+		h.Set("X-Accel-Buffering", "no")
+
+		rc := http.NewResponseController(w)
+		if err := rc.SetWriteDeadline(time.Time{}); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			return
+		}
+
+		ch, unsubscribe := provider.Subscribe()
+		defer unsubscribe()
+
+		if err := writeSSESnapshot(w, rc, provider.Snapshot()); err != nil {
+			return
+		}
+
+		ticker := time.NewTicker(keepaliveInterval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case snap, ok := <-ch:
+				if !ok {
+					return
+				}
+				if err := writeSSESnapshot(w, rc, snap); err != nil {
+					return
+				}
+			case <-ticker.C:
+				if err := writeSSEPing(w, rc); err != nil {
+					return
+				}
+			}
+		}
+	}
+}
+
+func writeSSESnapshot(w http.ResponseWriter, rc *http.ResponseController, snap events.Snapshot) error {
+	data, err := json.Marshal(snap)
+	if err != nil {
+		return err
+	}
+
+	var buf bytes.Buffer
+	buf.Grow(len("event: snapshot\ndata: \n\n") + len(data))
+	buf.WriteString("event: snapshot\ndata: ")
+	buf.Write(data)
+	buf.WriteString("\n\n")
+
+	if _, err := w.Write(buf.Bytes()); err != nil {
+		return err
+	}
+	if err := rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	return nil
+}
+
+func writeSSEPing(w http.ResponseWriter, rc *http.ResponseController) error {
+	if _, err := w.Write([]byte(": ping\n\n")); err != nil {
+		return err
+	}
+	if err := rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	return nil
 }
 
 func apiNotFoundHandler(w http.ResponseWriter, _ *http.Request) {
