@@ -1,0 +1,23 @@
+{
+  "data": [
+    {
+      "name": "baseline",
+      "parent": "",
+      "snaptime": 1733900000,
+      "description": "Clean base install",
+      "vmstate": 0
+    },
+    {
+      "name": "before-upgrade",
+      "parent": "baseline",
+      "snaptime": 1733950000,
+      "description": "Before OS upgrade",
+      "vmstate": 1
+    },
+    {
+      "name": "current",
+      "parent": "before-upgrade",
+      "description": "You are here!"
+    }
+  ]
+}

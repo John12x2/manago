@@ -28,7 +28,9 @@ export function parseAppRoute(pathname: string, search: string): AppRoute {
   }
 
   const params = new URLSearchParams(search);
-  const tab: GuestDetailTab = params.get('tab') === 'tasks' ? 'tasks' : 'overview';
+  const rawTab = params.get('tab');
+  const tab: GuestDetailTab =
+    rawTab === 'snapshots' || rawTab === 'backups' || rawTab === 'tasks' ? rawTab : 'overview';
 
   return {
     kind: 'guest',
@@ -39,7 +41,7 @@ export function parseAppRoute(pathname: string, search: string): AppRoute {
   };
 }
 
-/** Builds a LabDeck guest detail SPA path, appending ?tab=tasks when requested. */
+/** Builds a LabDeck guest detail SPA path, appending ?tab=<tab> for non-overview tabs. */
 export function buildGuestPath(
   node: string,
   type: string,
@@ -47,7 +49,10 @@ export function buildGuestPath(
   tab?: GuestDetailTab,
 ): string {
   const base = `/guests/${encodeURIComponent(node)}/${encodeURIComponent(type)}/${vmid}`;
-  return tab === 'tasks' ? `${base}?tab=tasks` : base;
+  if (tab === 'snapshots' || tab === 'backups' || tab === 'tasks') {
+    return `${base}?tab=${tab}`;
+  }
+  return base;
 }
 
 /** Builds a safe external Proxmox VE deep-link URL from an origin-validated base URL. */

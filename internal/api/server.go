@@ -45,7 +45,7 @@ type EventsProvider interface {
 	Subscribe() (<-chan events.Snapshot, func())
 }
 
-// ProxmoxController executes power control, guest inspection, and task calls against Proxmox VE.
+// ProxmoxController executes power control, guest inspection, snapshot, backup, and task calls against Proxmox VE.
 type ProxmoxController interface {
 	BaseURL() string
 	PowerAction(ctx context.Context, node string, guestType proxmox.GuestType, vmid int, action proxmox.PowerAction) (string, error)
@@ -57,6 +57,13 @@ type ProxmoxController interface {
 	GuestRRDData(ctx context.Context, node string, guestType proxmox.GuestType, vmid int, timeframe proxmox.RRDTimeframe) ([]proxmox.RRDPoint, error)
 	QEMUAgentInterfaces(ctx context.Context, node string, vmid int) ([]proxmox.NetworkInterface, error)
 	LXCInterfaces(ctx context.Context, node string, vmid int) ([]proxmox.NetworkInterface, error)
+	Snapshots(ctx context.Context, node string, guestType proxmox.GuestType, vmid int) ([]proxmox.SnapshotInfo, error)
+	CreateSnapshot(ctx context.Context, node string, guestType proxmox.GuestType, vmid int, params proxmox.CreateSnapshotParams) (string, error)
+	RollbackSnapshot(ctx context.Context, node string, guestType proxmox.GuestType, vmid int, snapname string) (string, error)
+	DeleteSnapshot(ctx context.Context, node string, guestType proxmox.GuestType, vmid int, snapname string) (string, error)
+	NodeBackupStorages(ctx context.Context, node string) ([]proxmox.StorageInfo, error)
+	StorageBackups(ctx context.Context, node, storage string, vmid int) ([]proxmox.BackupContent, error)
+	CreateBackup(ctx context.Context, node string, params proxmox.BackupParams) (string, error)
 }
 
 // TaskTracker is optionally implemented by an EventsProvider to track transient power transitions.
@@ -205,6 +212,77 @@ type guestRRDResponse struct {
 	Points    []proxmox.RRDPoint `json:"points"`
 }
 
+type snapshotItemResponse struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Parent      string `json:"parent"`
+	SnapTime    int64  `json:"snaptime"`
+	VMState     bool   `json:"vmstate"`
+	Current     bool   `json:"current"`
+}
+
+type snapshotsListResponse struct {
+	Snapshots []snapshotItemResponse `json:"snapshots"`
+}
+
+type createSnapshotRequest struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	VMState     bool   `json:"vmstate"`
+}
+
+type snapshotTaskResponse struct {
+	UPID     string `json:"upid"`
+	Node     string `json:"node"`
+	Type     string `json:"type"`
+	VMID     int    `json:"vmid"`
+	Action   string `json:"action"`
+	Snapshot string `json:"snapshot"`
+}
+
+type backupStorageResponse struct {
+	Storage string `json:"storage"`
+	Type    string `json:"type"`
+	Avail   int64  `json:"avail"`
+	Used    int64  `json:"used"`
+	Total   int64  `json:"total"`
+	Active  bool   `json:"active"`
+	Enabled bool   `json:"enabled"`
+}
+
+type backupArchiveResponse struct {
+	VolID     string `json:"volid"`
+	Storage   string `json:"storage"`
+	Format    string `json:"format"`
+	Size      int64  `json:"size"`
+	CTime     int64  `json:"ctime"`
+	VMID      int    `json:"vmid"`
+	Notes     string `json:"notes"`
+	Protected bool   `json:"protected"`
+}
+
+type guestBackupsResponse struct {
+	Storages []backupStorageResponse `json:"storages"`
+	Backups  []backupArchiveResponse `json:"backups"`
+	Warnings []string                `json:"warnings"`
+}
+
+type createBackupRequest struct {
+	Storage  string `json:"storage"`
+	Mode     string `json:"mode"`
+	Compress string `json:"compress"`
+}
+
+type backupTaskResponse struct {
+	UPID     string `json:"upid"`
+	Node     string `json:"node"`
+	Type     string `json:"type"`
+	VMID     int    `json:"vmid"`
+	Storage  string `json:"storage"`
+	Mode     string `json:"mode"`
+	Compress string `json:"compress"`
+}
+
 type statusResponseWriter struct {
 	http.ResponseWriter
 	status      int
@@ -275,6 +353,12 @@ func newRouterWithKeepalive(
 	r.Post("/api/nodes/{node}/{type}/{vmid}/power", powerActionHandler(controller, tracker, readOnly, logger))
 	r.Get("/api/nodes/{node}/{type}/{vmid}/detail", guestDetailHandler(controller))
 	r.Get("/api/nodes/{node}/{type}/{vmid}/rrddata", guestRRDHandler(controller))
+	r.Get("/api/nodes/{node}/{type}/{vmid}/snapshots", listSnapshotsHandler(controller))
+	r.Post("/api/nodes/{node}/{type}/{vmid}/snapshots", createSnapshotHandler(controller, readOnly, logger))
+	r.Post("/api/nodes/{node}/{type}/{vmid}/snapshots/{snapname}/rollback", rollbackSnapshotHandler(controller, readOnly, logger))
+	r.Delete("/api/nodes/{node}/{type}/{vmid}/snapshots/{snapname}", deleteSnapshotHandler(controller, readOnly, logger))
+	r.Get("/api/nodes/{node}/{type}/{vmid}/backups", listBackupsHandler(controller))
+	r.Post("/api/nodes/{node}/{type}/{vmid}/backups", createBackupHandler(controller, readOnly, logger))
 	r.Post("/api/bulk/power", bulkPowerHandler(controller, tracker, readOnly, logger))
 	r.Get("/api/tasks", tasksHandler(controller))
 	r.Get("/api/nodes/{node}/tasks/{upid}/status", taskStatusHandler(controller))
@@ -843,6 +927,441 @@ func guestRRDHandler(controller ProxmoxController) http.HandlerFunc {
 		writeJSON(w, http.StatusOK, guestRRDResponse{
 			Timeframe: string(timeframe),
 			Points:    points,
+		})
+	}
+}
+
+func listSnapshotsHandler(controller ProxmoxController) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		node, guestType, vmid, errMsg := validateGuestPathParams(r)
+		if errMsg != "" {
+			writeError(w, http.StatusBadRequest, errMsg)
+			return
+		}
+		if controller == nil {
+			writeError(w, http.StatusServiceUnavailable, "Proxmox connection not configured")
+			return
+		}
+
+		snaps, err := controller.Snapshots(r.Context(), node, guestType, vmid)
+		if err != nil {
+			status, safeMsg := mapProxmoxError(err)
+			writeError(w, status, safeMsg)
+			return
+		}
+
+		items := make([]snapshotItemResponse, 0, len(snaps))
+		for _, s := range snaps {
+			items = append(items, snapshotItemResponse{
+				Name:        s.Name,
+				Description: s.Description,
+				Parent:      s.Parent,
+				SnapTime:    s.SnapTime,
+				VMState:     s.VMState != 0,
+				Current:     strings.EqualFold(s.Name, "current"),
+			})
+		}
+
+		slices.SortFunc(items, func(a, b snapshotItemResponse) int {
+			if a.Current != b.Current {
+				if a.Current {
+					return 1
+				}
+				return -1
+			}
+			if c := cmp.Compare(a.SnapTime, b.SnapTime); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.Name, b.Name)
+		})
+
+		writeJSON(w, http.StatusOK, snapshotsListResponse{Snapshots: items})
+	}
+}
+
+func createSnapshotHandler(
+	controller ProxmoxController,
+	readOnly bool,
+	logger *slog.Logger,
+) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		node, guestType, vmid, errMsg := validateGuestPathParams(r)
+		if errMsg != "" {
+			writeError(w, http.StatusBadRequest, errMsg)
+			return
+		}
+
+		var req createSnapshotRequest
+		if status, errMsg := decodeStrictJSON(w, r, &req); status != 0 {
+			writeError(w, status, errMsg)
+			return
+		}
+
+		if err := proxmox.ValidateSnapshotName(req.Name); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := proxmox.ValidateSnapshotDescription(req.Description); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+
+		if readOnly {
+			logger.Info("audit",
+				"action", "snapshot_create",
+				"node", node,
+				"type", guestType,
+				"vmid", vmid,
+				"snapshot", req.Name,
+				"result", "blocked_read_only",
+			)
+			writeError(w, http.StatusForbidden, "LabDeck is running in read-only mode")
+			return
+		}
+		if controller == nil {
+			writeError(w, http.StatusServiceUnavailable, "Proxmox connection not configured")
+			return
+		}
+
+		vmState := guestType == proxmox.GuestQEMU && req.VMState
+		upid, err := controller.CreateSnapshot(r.Context(), node, guestType, vmid, proxmox.CreateSnapshotParams{
+			Name:        req.Name,
+			Description: req.Description,
+			VMState:     vmState,
+		})
+		if err != nil {
+			status, safeMsg := mapProxmoxError(err)
+			logger.Info("audit",
+				"action", "snapshot_create",
+				"node", node,
+				"type", guestType,
+				"vmid", vmid,
+				"snapshot", req.Name,
+				"upid", upid,
+				"result", "error",
+			)
+			writeError(w, status, safeMsg)
+			return
+		}
+
+		logger.Info("audit",
+			"action", "snapshot_create",
+			"node", node,
+			"type", guestType,
+			"vmid", vmid,
+			"snapshot", req.Name,
+			"upid", upid,
+			"result", "accepted",
+		)
+
+		writeJSON(w, http.StatusAccepted, snapshotTaskResponse{
+			UPID:     upid,
+			Node:     node,
+			Type:     string(guestType),
+			VMID:     vmid,
+			Action:   "snapshot_create",
+			Snapshot: req.Name,
+		})
+	}
+}
+
+func rollbackSnapshotHandler(
+	controller ProxmoxController,
+	readOnly bool,
+	logger *slog.Logger,
+) http.HandlerFunc {
+	return snapshotActionHandler(controller, "snapshot_rollback", readOnly, logger, func(
+		ctx context.Context,
+		ctrl ProxmoxController,
+		node string,
+		guestType proxmox.GuestType,
+		vmid int,
+		snapname string,
+	) (string, error) {
+		return ctrl.RollbackSnapshot(ctx, node, guestType, vmid, snapname)
+	})
+}
+
+func deleteSnapshotHandler(
+	controller ProxmoxController,
+	readOnly bool,
+	logger *slog.Logger,
+) http.HandlerFunc {
+	return snapshotActionHandler(controller, "snapshot_delete", readOnly, logger, func(
+		ctx context.Context,
+		ctrl ProxmoxController,
+		node string,
+		guestType proxmox.GuestType,
+		vmid int,
+		snapname string,
+	) (string, error) {
+		return ctrl.DeleteSnapshot(ctx, node, guestType, vmid, snapname)
+	})
+}
+
+func snapshotActionHandler(
+	controller ProxmoxController,
+	action string,
+	readOnly bool,
+	logger *slog.Logger,
+	execFn func(ctx context.Context, ctrl ProxmoxController, node string, guestType proxmox.GuestType, vmid int, snapname string) (string, error),
+) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		node, guestType, vmid, errMsg := validateGuestPathParams(r)
+		if errMsg != "" {
+			writeError(w, http.StatusBadRequest, errMsg)
+			return
+		}
+		snapname, errMsg := validateSnapshotPathParam(r)
+		if errMsg != "" {
+			writeError(w, http.StatusBadRequest, errMsg)
+			return
+		}
+
+		if readOnly {
+			logger.Info("audit",
+				"action", action,
+				"node", node,
+				"type", guestType,
+				"vmid", vmid,
+				"snapshot", snapname,
+				"result", "blocked_read_only",
+			)
+			writeError(w, http.StatusForbidden, "LabDeck is running in read-only mode")
+			return
+		}
+		if controller == nil {
+			writeError(w, http.StatusServiceUnavailable, "Proxmox connection not configured")
+			return
+		}
+
+		upid, err := execFn(r.Context(), controller, node, guestType, vmid, snapname)
+		if err != nil {
+			status, safeMsg := mapProxmoxError(err)
+			logger.Info("audit",
+				"action", action,
+				"node", node,
+				"type", guestType,
+				"vmid", vmid,
+				"snapshot", snapname,
+				"upid", upid,
+				"result", "error",
+			)
+			writeError(w, status, safeMsg)
+			return
+		}
+
+		logger.Info("audit",
+			"action", action,
+			"node", node,
+			"type", guestType,
+			"vmid", vmid,
+			"snapshot", snapname,
+			"upid", upid,
+			"result", "accepted",
+		)
+
+		writeJSON(w, http.StatusAccepted, snapshotTaskResponse{
+			UPID:     upid,
+			Node:     node,
+			Type:     string(guestType),
+			VMID:     vmid,
+			Action:   action,
+			Snapshot: snapname,
+		})
+	}
+}
+
+func validateSnapshotPathParam(r *http.Request) (string, string) {
+	rawSnap := chi.URLParam(r, "snapname")
+	snapname, err := url.PathUnescape(rawSnap)
+	if err != nil {
+		return "", "invalid snapshot name encoding"
+	}
+	if err := proxmox.ValidateSnapshotName(snapname); err != nil {
+		return "", err.Error()
+	}
+	return snapname, ""
+}
+
+func listBackupsHandler(controller ProxmoxController) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		node, _, vmid, errMsg := validateGuestPathParams(r)
+		if errMsg != "" {
+			writeError(w, http.StatusBadRequest, errMsg)
+			return
+		}
+		if controller == nil {
+			writeError(w, http.StatusServiceUnavailable, "Proxmox connection not configured")
+			return
+		}
+
+		storages, err := controller.NodeBackupStorages(r.Context(), node)
+		if err != nil {
+			status, safeMsg := mapProxmoxError(err)
+			writeError(w, status, safeMsg)
+			return
+		}
+
+		storageItems := make([]backupStorageResponse, 0, len(storages))
+		for _, st := range storages {
+			storageItems = append(storageItems, backupStorageResponse{
+				Storage: st.Storage,
+				Type:    st.Type,
+				Avail:   st.Avail,
+				Used:    st.Used,
+				Total:   st.Total,
+				Active:  st.Active != 0,
+				Enabled: st.Enabled != 0,
+			})
+		}
+		slices.SortFunc(storageItems, func(a, b backupStorageResponse) int {
+			return cmp.Compare(a.Storage, b.Storage)
+		})
+
+		backups := []backupArchiveResponse{}
+		warnings := []string{}
+
+		for _, st := range storageItems {
+			if !st.Active || !st.Enabled {
+				continue
+			}
+			if err := proxmox.ValidateStorageName(st.Storage); err != nil {
+				continue
+			}
+
+			contents, err := controller.StorageBackups(r.Context(), node, st.Storage, vmid)
+			if err != nil {
+				_, safeMsg := mapProxmoxError(err)
+				warnings = append(warnings, fmt.Sprintf("storage %s: %s", st.Storage, safeMsg))
+				continue
+			}
+			for _, b := range contents {
+				backups = append(backups, backupArchiveResponse{
+					VolID:     b.VolID,
+					Storage:   st.Storage,
+					Format:    b.Format,
+					Size:      b.Size,
+					CTime:     b.CTime,
+					VMID:      b.VMID,
+					Notes:     b.Notes,
+					Protected: b.Protected != 0,
+				})
+			}
+		}
+
+		slices.SortFunc(backups, func(a, b backupArchiveResponse) int {
+			if c := cmp.Compare(b.CTime, a.CTime); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.VolID, b.VolID)
+		})
+
+		writeJSON(w, http.StatusOK, guestBackupsResponse{
+			Storages: storageItems,
+			Backups:  backups,
+			Warnings: warnings,
+		})
+	}
+}
+
+func createBackupHandler(
+	controller ProxmoxController,
+	readOnly bool,
+	logger *slog.Logger,
+) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		node, guestType, vmid, errMsg := validateGuestPathParams(r)
+		if errMsg != "" {
+			writeError(w, http.StatusBadRequest, errMsg)
+			return
+		}
+
+		var req createBackupRequest
+		if status, errMsg := decodeStrictJSON(w, r, &req); status != 0 {
+			writeError(w, status, errMsg)
+			return
+		}
+
+		if err := proxmox.ValidateStorageName(req.Storage); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		mode := proxmox.BackupMode(req.Mode)
+		if err := proxmox.ValidateBackupMode(mode); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		compress := proxmox.BackupCompress(req.Compress)
+		if err := proxmox.ValidateBackupCompress(compress); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if compress == "" {
+			compress = proxmox.BackupCompressZstd
+		}
+
+		if readOnly {
+			logger.Info("audit",
+				"action", "backup_create",
+				"node", node,
+				"type", guestType,
+				"vmid", vmid,
+				"storage", req.Storage,
+				"mode", mode,
+				"result", "blocked_read_only",
+			)
+			writeError(w, http.StatusForbidden, "LabDeck is running in read-only mode")
+			return
+		}
+		if controller == nil {
+			writeError(w, http.StatusServiceUnavailable, "Proxmox connection not configured")
+			return
+		}
+
+		upid, err := controller.CreateBackup(r.Context(), node, proxmox.BackupParams{
+			VMID:     vmid,
+			Storage:  req.Storage,
+			Mode:     mode,
+			Compress: compress,
+		})
+		if err != nil {
+			status, safeMsg := mapProxmoxError(err)
+			logger.Info("audit",
+				"action", "backup_create",
+				"node", node,
+				"type", guestType,
+				"vmid", vmid,
+				"storage", req.Storage,
+				"mode", mode,
+				"upid", upid,
+				"result", "error",
+			)
+			writeError(w, status, safeMsg)
+			return
+		}
+
+		logger.Info("audit",
+			"action", "backup_create",
+			"node", node,
+			"type", guestType,
+			"vmid", vmid,
+			"storage", req.Storage,
+			"mode", mode,
+			"upid", upid,
+			"result", "accepted",
+		)
+
+		writeJSON(w, http.StatusAccepted, backupTaskResponse{
+			UPID:     upid,
+			Node:     node,
+			Type:     string(guestType),
+			VMID:     vmid,
+			Storage:  req.Storage,
+			Mode:     string(mode),
+			Compress: string(compress),
 		})
 	}
 }

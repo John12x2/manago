@@ -19,6 +19,22 @@ test('parseAppRoute parses valid guest routes and tab query params', () => {
     tab: 'tasks',
   });
 
+  assert.deepEqual(parseAppRoute('/guests/pve1/qemu/100', '?tab=snapshots'), {
+    kind: 'guest',
+    node: 'pve1',
+    type: 'qemu',
+    vmid: 100,
+    tab: 'snapshots',
+  });
+
+  assert.deepEqual(parseAppRoute('/guests/pve1/lxc/102', '?tab=backups'), {
+    kind: 'guest',
+    node: 'pve1',
+    type: 'lxc',
+    vmid: 102,
+    tab: 'backups',
+  });
+
   assert.deepEqual(parseAppRoute('/guests/a/qemu/105', '?tab=overview'), {
     kind: 'guest',
     node: 'a',
@@ -79,6 +95,8 @@ test('parseAppRoute falls back to dashboard for /, unknown paths, and invalid pa
 test('buildGuestPath constructs encoded paths and handles optional tab', () => {
   assert.equal(buildGuestPath('pve1', 'qemu', 100), '/guests/pve1/qemu/100');
   assert.equal(buildGuestPath('pve1', 'qemu', 100, 'overview'), '/guests/pve1/qemu/100');
+  assert.equal(buildGuestPath('pve1', 'qemu', 100, 'snapshots'), '/guests/pve1/qemu/100?tab=snapshots');
+  assert.equal(buildGuestPath('pve1', 'lxc', 102, 'backups'), '/guests/pve1/lxc/102?tab=backups');
   assert.equal(buildGuestPath('pve1', 'lxc', 202, 'tasks'), '/guests/pve1/lxc/202?tab=tasks');
   assert.equal(buildGuestPath('node/1', 'qemu', 101), '/guests/node%2F1/qemu/101');
 });

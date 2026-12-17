@@ -681,3 +681,405 @@ func TestMockPVELXCInterfaces(t *testing.T) {
 		t.Fatalf("unknown lxc/999 interfaces status = %d, want 404", code)
 	}
 }
+
+func doFormRequest(t *testing.T, client *http.Client, method, targetURL, authHeader string, form url.Values, out any) (int, []byte) {
+	t.Helper()
+
+	var bodyReader io.Reader
+	if form != nil {
+		bodyReader = strings.NewReader(form.Encode())
+	}
+	req, err := http.NewRequest(method, targetURL, bodyReader)
+	if err != nil {
+		t.Fatalf("NewRequest(%s %s) error: %v", method, targetURL, err)
+	}
+	if authHeader != "" {
+		req.Header.Set("Authorization", authHeader)
+	}
+	if form != nil {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("Do(%s %s) error: %v", method, targetURL, err)
+	}
+	defer func() {
+		_ = resp.Body.Close()
+	}()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("ReadAll(%s %s) error: %v", method, targetURL, err)
+	}
+
+	if out != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if err := json.Unmarshal(body, out); err != nil {
+			t.Fatalf("Unmarshal(%s %s) error: %v; body=%s", method, targetURL, err, string(body))
+		}
+	}
+	return resp.StatusCode, body
+}
+
+func TestMockPVEM5EndpointsAuthRequired(t *testing.T) {
+	srv, client, _ := setupTestServer(t, 10*time.Millisecond)
+
+	cases := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api2/json/nodes/pve/qemu/100/snapshot"},
+		{http.MethodPost, "/api2/json/nodes/pve/qemu/100/snapshot"},
+		{http.MethodPost, "/api2/json/nodes/pve/qemu/100/snapshot/baseline/rollback"},
+		{http.MethodDelete, "/api2/json/nodes/pve/qemu/100/snapshot/baseline"},
+		{http.MethodGet, "/api2/json/nodes/pve/storage"},
+		{http.MethodGet, "/api2/json/nodes/pve/storage/local/content"},
+		{http.MethodPost, "/api2/json/nodes/pve/vzdump"},
+	}
+
+	for _, tc := range cases {
+		for _, badAuth := range []string{"", "PVEAPIToken=" + mockPrincipal + "=wrong"} {
+			code, body := doJSONRequest(t, client, tc.method, srv.URL+tc.path, badAuth, nil)
+			if code != http.StatusUnauthorized {
+				t.Fatalf("%s %s auth=%q status = %d, want 401; body=%s", tc.method, tc.path, badAuth, code, string(body))
+			}
+			var errEnv apiErrorEnvelope
+			if err := json.Unmarshal(body, &errEnv); err != nil {
+				t.Fatalf("%s %s unmarshal 401 error: %v", tc.method, tc.path, err)
+			}
+			if errEnv.Error == "" {
+				t.Fatalf("%s %s expected non-empty error field in 401 response, got %s", tc.method, tc.path, string(body))
+			}
+		}
+	}
+}
+
+func TestMockPVESnapshotsLifecycle(t *testing.T) {
+	srv, client, authHeader := setupTestServer(t, 20*time.Millisecond)
+
+	// 1. Seeded snapshots on qemu/100, lxc/200, and empty guest qemu/101.
+	var qemu100Snaps struct {
+		Data []snapshotItem `json:"data"`
+	}
+	code, _ := doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/qemu/100/snapshot", authHeader, &qemu100Snaps)
+	if code != http.StatusOK {
+		t.Fatalf("qemu/100 snapshot list status = %d, want 200", code)
+	}
+	if len(qemu100Snaps.Data) != 3 {
+		t.Fatalf("len(qemu/100 snapshots) = %d, want 3", len(qemu100Snaps.Data))
+	}
+	if qemu100Snaps.Data[0].Name != "baseline" || qemu100Snaps.Data[0].Parent != "" ||
+		qemu100Snaps.Data[1].Name != "before-upgrade" || qemu100Snaps.Data[1].Parent != "baseline" || qemu100Snaps.Data[1].VMState != 1 ||
+		qemu100Snaps.Data[2].Name != "current" || qemu100Snaps.Data[2].Parent != "before-upgrade" || qemu100Snaps.Data[2].Description != "You are here!" {
+		t.Fatalf("unexpected qemu/100 seeded snapshots: %+v", qemu100Snaps.Data)
+	}
+
+	var lxc200Snaps struct {
+		Data []snapshotItem `json:"data"`
+	}
+	code, _ = doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/lxc/200/snapshot", authHeader, &lxc200Snaps)
+	if code != http.StatusOK {
+		t.Fatalf("lxc/200 snapshot list status = %d, want 200", code)
+	}
+	if len(lxc200Snaps.Data) != 2 || lxc200Snaps.Data[0].Name != "clean-install" || lxc200Snaps.Data[1].Name != "current" || lxc200Snaps.Data[1].Parent != "clean-install" {
+		t.Fatalf("unexpected lxc/200 seeded snapshots: %+v", lxc200Snaps.Data)
+	}
+
+	var qemu101Snaps struct {
+		Data []snapshotItem `json:"data"`
+	}
+	code, _ = doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/qemu/101/snapshot", authHeader, &qemu101Snaps)
+	if code != http.StatusOK {
+		t.Fatalf("qemu/101 snapshot list status = %d, want 200", code)
+	}
+	if len(qemu101Snaps.Data) != 1 || qemu101Snaps.Data[0].Name != "current" || qemu101Snaps.Data[0].Parent != "" {
+		t.Fatalf("unexpected qemu/101 initial snapshots: %+v", qemu101Snaps.Data)
+	}
+
+	// Unknown guest/node -> 404, invalid vmid -> 400.
+	code, _ = doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/qemu/999/snapshot", authHeader, nil)
+	if code != http.StatusNotFound {
+		t.Fatalf("unknown guest snapshot status = %d, want 404", code)
+	}
+	code, _ = doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/other/qemu/100/snapshot", authHeader, nil)
+	if code != http.StatusNotFound {
+		t.Fatalf("unknown node snapshot status = %d, want 404", code)
+	}
+	code, _ = doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/qemu/99/snapshot", authHeader, nil)
+	if code != http.StatusBadRequest {
+		t.Fatalf("invalid vmid snapshot status = %d, want 400", code)
+	}
+
+	// 2. Reject invalid create requests with 400.
+	badForms := []url.Values{
+		{"snapname": {""}},
+		{"snapname": {"1starts-with-digit"}},
+		{"snapname": {"bad space"}},
+		{"snapname": {"current"}},
+		{"snapname": {strings.Repeat("a", 41)}},
+		{"snapname": {"baseline"}}, // duplicate
+		{"snapname": {"valid-name"}, "description": {strings.Repeat("x", 513)}},
+		{"snapname": {"valid-name"}, "vmstate": {"maybe"}},
+	}
+	for _, form := range badForms {
+		code, body := doFormRequest(t, client, http.MethodPost, srv.URL+"/api2/json/nodes/pve/qemu/100/snapshot", authHeader, form, nil)
+		if code != http.StatusBadRequest {
+			t.Fatalf("create snapshot form=%v status = %d, want 400; body=%s", form, code, string(body))
+		}
+	}
+	// Reject template snapshot create/rollback/delete.
+	code, _ = doFormRequest(t, client, http.MethodPost, srv.URL+"/api2/json/nodes/pve/qemu/102/snapshot", authHeader, url.Values{"snapname": {"tmpl-snap"}}, nil)
+	if code != http.StatusBadRequest {
+		t.Fatalf("template create snapshot status = %d, want 400", code)
+	}
+	code, _ = doJSONRequest(t, client, http.MethodPost, srv.URL+"/api2/json/nodes/pve/qemu/102/snapshot/baseline/rollback", authHeader, nil)
+	if code != http.StatusBadRequest {
+		t.Fatalf("template rollback snapshot status = %d, want 400", code)
+	}
+	code, _ = doJSONRequest(t, client, http.MethodDelete, srv.URL+"/api2/json/nodes/pve/qemu/102/snapshot/baseline", authHeader, nil)
+	if code != http.StatusBadRequest {
+		t.Fatalf("template delete snapshot status = %d, want 400", code)
+	}
+
+	// 3. Create snapshot on qemu/100 and wait for task completion.
+	var upidEnv struct {
+		Data string `json:"data"`
+	}
+	createForm := url.Values{
+		"snapname":    {"after-upgrade"},
+		"description": {"Post kernel upgrade"},
+		"vmstate":     {"1"},
+	}
+	code, _ = doFormRequest(t, client, http.MethodPost, srv.URL+"/api2/json/nodes/pve/qemu/100/snapshot", authHeader, createForm, &upidEnv)
+	if code != http.StatusOK || upidEnv.Data == "" {
+		t.Fatalf("create qemu/100 snapshot code=%d data=%q", code, upidEnv.Data)
+	}
+	st := waitForTaskDone(t, client, srv.URL, authHeader, upidEnv.Data)
+	if st.ExitStatus != "OK" || st.Type != "qmsnapshot" {
+		t.Fatalf("create snapshot task = %+v, want OK + qmsnapshot", st)
+	}
+
+	code, _ = doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/qemu/100/snapshot", authHeader, &qemu100Snaps)
+	if code != http.StatusOK || len(qemu100Snaps.Data) != 4 {
+		t.Fatalf("after create qemu/100 snapshots = %+v (code=%d)", qemu100Snaps.Data, code)
+	}
+	created := qemu100Snaps.Data[2]
+	if created.Name != "after-upgrade" || created.Parent != "before-upgrade" || created.VMState != 1 || created.Description != "Post kernel upgrade" {
+		t.Fatalf("created snapshot = %+v", created)
+	}
+	if qemu100Snaps.Data[3].Name != "current" || qemu100Snaps.Data[3].Parent != "after-upgrade" {
+		t.Fatalf("current after create = %+v", qemu100Snaps.Data[3])
+	}
+
+	// 4. Reject rollback/delete for "current" (400) and missing snapshot (404).
+	code, _ = doJSONRequest(t, client, http.MethodPost, srv.URL+"/api2/json/nodes/pve/qemu/100/snapshot/current/rollback", authHeader, nil)
+	if code != http.StatusBadRequest {
+		t.Fatalf("rollback current status = %d, want 400", code)
+	}
+	code, _ = doJSONRequest(t, client, http.MethodDelete, srv.URL+"/api2/json/nodes/pve/qemu/100/snapshot/current", authHeader, nil)
+	if code != http.StatusBadRequest {
+		t.Fatalf("delete current status = %d, want 400", code)
+	}
+	code, _ = doJSONRequest(t, client, http.MethodPost, srv.URL+"/api2/json/nodes/pve/qemu/100/snapshot/nonexistent/rollback", authHeader, nil)
+	if code != http.StatusNotFound {
+		t.Fatalf("rollback missing status = %d, want 404", code)
+	}
+	code, _ = doJSONRequest(t, client, http.MethodDelete, srv.URL+"/api2/json/nodes/pve/qemu/100/snapshot/nonexistent", authHeader, nil)
+	if code != http.StatusNotFound {
+		t.Fatalf("delete missing status = %d, want 404", code)
+	}
+
+	// 5. Rollback qemu/100 to "baseline" and verify current parent becomes "baseline".
+	code, _ = doJSONRequest(t, client, http.MethodPost, srv.URL+"/api2/json/nodes/pve/qemu/100/snapshot/baseline/rollback", authHeader, &upidEnv)
+	if code != http.StatusOK || upidEnv.Data == "" {
+		t.Fatalf("rollback qemu/100 code=%d data=%q", code, upidEnv.Data)
+	}
+	st = waitForTaskDone(t, client, srv.URL, authHeader, upidEnv.Data)
+	if st.ExitStatus != "OK" || st.Type != "qmrollback" {
+		t.Fatalf("rollback task = %+v, want OK + qmrollback", st)
+	}
+	code, _ = doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/qemu/100/snapshot", authHeader, &qemu100Snaps)
+	if code != http.StatusOK || qemu100Snaps.Data[len(qemu100Snaps.Data)-1].Parent != "baseline" {
+		t.Fatalf("current after rollback = %+v", qemu100Snaps.Data)
+	}
+
+	// 6. Delete "before-upgrade" -> child "after-upgrade" must reparent to "baseline".
+	code, _ = doJSONRequest(t, client, http.MethodDelete, srv.URL+"/api2/json/nodes/pve/qemu/100/snapshot/before-upgrade", authHeader, &upidEnv)
+	if code != http.StatusOK || upidEnv.Data == "" {
+		t.Fatalf("delete qemu/100 snapshot code=%d data=%q", code, upidEnv.Data)
+	}
+	st = waitForTaskDone(t, client, srv.URL, authHeader, upidEnv.Data)
+	if st.ExitStatus != "OK" || st.Type != "qmdelsnapshot" {
+		t.Fatalf("delete snapshot task = %+v, want OK + qmdelsnapshot", st)
+	}
+	code, _ = doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/qemu/100/snapshot", authHeader, &qemu100Snaps)
+	if code != http.StatusOK || len(qemu100Snaps.Data) != 3 {
+		t.Fatalf("after delete qemu/100 snapshots = %+v (code=%d)", qemu100Snaps.Data, code)
+	}
+	if qemu100Snaps.Data[0].Name != "baseline" || qemu100Snaps.Data[1].Name != "after-upgrade" || qemu100Snaps.Data[1].Parent != "baseline" {
+		t.Fatalf("reparented snapshots = %+v", qemu100Snaps.Data)
+	}
+
+	// 7. Create + delete on lxc/200 to verify vzsnapshot/vzdelsnapshot and current reparenting.
+	code, _ = doFormRequest(t, client, http.MethodPost, srv.URL+"/api2/json/nodes/pve/lxc/200/snapshot", authHeader, url.Values{"snapname": {"pre-dns-change"}}, &upidEnv)
+	if code != http.StatusOK {
+		t.Fatalf("create lxc/200 snapshot status = %d", code)
+	}
+	st = waitForTaskDone(t, client, srv.URL, authHeader, upidEnv.Data)
+	if st.ExitStatus != "OK" || st.Type != "vzsnapshot" {
+		t.Fatalf("lxc create snapshot task = %+v", st)
+	}
+
+	code, _ = doJSONRequest(t, client, http.MethodDelete, srv.URL+"/api2/json/nodes/pve/lxc/200/snapshot/pre-dns-change", authHeader, &upidEnv)
+	if code != http.StatusOK {
+		t.Fatalf("delete lxc/200 snapshot status = %d", code)
+	}
+	st = waitForTaskDone(t, client, srv.URL, authHeader, upidEnv.Data)
+	if st.ExitStatus != "OK" || st.Type != "vzdelsnapshot" {
+		t.Fatalf("lxc delete snapshot task = %+v", st)
+	}
+	code, _ = doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/lxc/200/snapshot", authHeader, &lxc200Snaps)
+	if code != http.StatusOK || len(lxc200Snaps.Data) != 2 || lxc200Snaps.Data[1].Parent != "clean-install" {
+		t.Fatalf("lxc/200 snapshots after delete = %+v", lxc200Snaps.Data)
+	}
+}
+
+func TestMockPVEStoragesAndBackups(t *testing.T) {
+	srv, client, authHeader := setupTestServer(t, 20*time.Millisecond)
+
+	// 1. Node storage listing and content filtering.
+	var storageEnv struct {
+		Data []nodeStorage `json:"data"`
+	}
+	code, _ := doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/storage?content=backup", authHeader, &storageEnv)
+	if code != http.StatusOK {
+		t.Fatalf("storage?content=backup status = %d, want 200", code)
+	}
+	if len(storageEnv.Data) != 2 {
+		t.Fatalf("len(backup storages) = %d, want 2", len(storageEnv.Data))
+	}
+	if storageEnv.Data[0].Storage != "local" || storageEnv.Data[1].Storage != "nas-backups" {
+		t.Fatalf("unexpected backup storages: %+v", storageEnv.Data)
+	}
+	for _, st := range storageEnv.Data {
+		if st.Active != 1 || st.Enabled != 1 || st.Total <= 0 || st.Avail <= 0 {
+			t.Fatalf("invalid storage stats: %+v", st)
+		}
+	}
+
+	code, _ = doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/storage?content=iso", authHeader, &storageEnv)
+	if code != http.StatusOK || len(storageEnv.Data) != 1 || storageEnv.Data[0].Storage != "local" {
+		t.Fatalf("storage?content=iso = %+v (code=%d)", storageEnv.Data, code)
+	}
+
+	code, _ = doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/other/storage", authHeader, nil)
+	if code != http.StatusNotFound {
+		t.Fatalf("unknown node storage status = %d, want 404", code)
+	}
+
+	// 2. Storage content listing with content & vmid filtering.
+	var contentEnv struct {
+		Data []storageContentItem `json:"data"`
+	}
+	code, _ = doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/storage/local/content?content=backup&vmid=100", authHeader, &contentEnv)
+	if code != http.StatusOK {
+		t.Fatalf("local content?content=backup&vmid=100 status = %d", code)
+	}
+	if len(contentEnv.Data) != 1 || contentEnv.Data[0].VMID != 100 || contentEnv.Data[0].Protected != 1 || contentEnv.Data[0].Notes == "" {
+		t.Fatalf("unexpected local content for vmid=100: %+v", contentEnv.Data)
+	}
+
+	code, _ = doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/storage/local/content?content=backup&vmid=200", authHeader, &contentEnv)
+	if code != http.StatusOK || len(contentEnv.Data) != 1 || contentEnv.Data[0].VMID != 200 || contentEnv.Data[0].Format != "tar.zst" {
+		t.Fatalf("unexpected local content for vmid=200: %+v (code=%d)", contentEnv.Data, code)
+	}
+
+	code, _ = doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/storage/nas-backups/content?content=backup&vmid=100", authHeader, &contentEnv)
+	if code != http.StatusOK || len(contentEnv.Data) != 1 || !strings.HasPrefix(contentEnv.Data[0].VolID, "nas-backups:backup/") {
+		t.Fatalf("unexpected nas-backups content for vmid=100: %+v (code=%d)", contentEnv.Data, code)
+	}
+
+	code, _ = doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/storage/missing/content", authHeader, nil)
+	if code != http.StatusNotFound {
+		t.Fatalf("unknown storage content status = %d, want 404", code)
+	}
+	code, _ = doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/storage/local/content?vmid=bad", authHeader, nil)
+	if code != http.StatusBadRequest {
+		t.Fatalf("invalid vmid storage content status = %d, want 400", code)
+	}
+
+	// 3. Reject invalid vzdump requests.
+	badDumpForms := []struct {
+		form     url.Values
+		wantCode int
+	}{
+		{url.Values{"vmid": {"bad"}, "storage": {"local"}, "mode": {"snapshot"}}, http.StatusBadRequest},
+		{url.Values{"vmid": {"100"}, "storage": {""}, "mode": {"snapshot"}}, http.StatusBadRequest},
+		{url.Values{"vmid": {"100"}, "storage": {"local"}, "mode": {"invalid"}}, http.StatusBadRequest},
+		{url.Values{"vmid": {"100"}, "storage": {"local"}, "mode": {"snapshot"}, "compress": {"xz"}}, http.StatusBadRequest},
+		{url.Values{"vmid": {"102"}, "storage": {"local"}, "mode": {"snapshot"}}, http.StatusBadRequest},
+		{url.Values{"vmid": {"999"}, "storage": {"local"}, "mode": {"snapshot"}}, http.StatusNotFound},
+		{url.Values{"vmid": {"100"}, "storage": {"nonexistent"}, "mode": {"snapshot"}}, http.StatusNotFound},
+	}
+	for _, tc := range badDumpForms {
+		code, body := doFormRequest(t, client, http.MethodPost, srv.URL+"/api2/json/nodes/pve/vzdump", authHeader, tc.form, nil)
+		if code != tc.wantCode {
+			t.Fatalf("vzdump form=%v status = %d, want %d; body=%s", tc.form, code, tc.wantCode, string(body))
+		}
+	}
+
+	// 4. Trigger valid async vzdump for qemu/100 to nas-backups and verify task + new archive.
+	var upidEnv struct {
+		Data string `json:"data"`
+	}
+	dumpForm := url.Values{
+		"vmid":     {"100"},
+		"storage":  {"nas-backups"},
+		"mode":     {"snapshot"},
+		"compress": {"zstd"},
+	}
+	code, _ = doFormRequest(t, client, http.MethodPost, srv.URL+"/api2/json/nodes/pve/vzdump", authHeader, dumpForm, &upidEnv)
+	if code != http.StatusOK || upidEnv.Data == "" {
+		t.Fatalf("vzdump qemu/100 code=%d data=%q", code, upidEnv.Data)
+	}
+	st := waitForTaskDone(t, client, srv.URL, authHeader, upidEnv.Data)
+	if st.ExitStatus != "OK" || st.Type != "vzdump" {
+		t.Fatalf("vzdump task = %+v, want OK + vzdump", st)
+	}
+
+	var logEnv struct {
+		Data []taskLogEntry `json:"data"`
+	}
+	logURL := srv.URL + "/api2/json/nodes/pve/tasks/" + url.PathEscape(upidEnv.Data) + "/log"
+	code, _ = doJSONRequest(t, client, http.MethodGet, logURL, authHeader, &logEnv)
+	if code != http.StatusOK || len(logEnv.Data) < 5 || logEnv.Data[len(logEnv.Data)-1].Text != "TASK OK" {
+		t.Fatalf("unexpected vzdump task logs (code=%d): %+v", code, logEnv.Data)
+	}
+
+	code, _ = doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/storage/nas-backups/content?content=backup&vmid=100", authHeader, &contentEnv)
+	if code != http.StatusOK || len(contentEnv.Data) != 2 {
+		t.Fatalf("nas-backups content after vzdump = %+v (code=%d), want 2 entries", contentEnv.Data, code)
+	}
+
+	// 5. Trigger valid async vzdump for lxc/201 to local with gzip compression.
+	code, _ = doFormRequest(t, client, http.MethodPost, srv.URL+"/api2/json/nodes/pve/vzdump", authHeader, url.Values{
+		"vmid":     {"201"},
+		"storage":  {"local"},
+		"mode":     {"stop"},
+		"compress": {"gzip"},
+	}, &upidEnv)
+	if code != http.StatusOK {
+		t.Fatalf("vzdump lxc/201 status = %d", code)
+	}
+	st = waitForTaskDone(t, client, srv.URL, authHeader, upidEnv.Data)
+	if st.ExitStatus != "OK" {
+		t.Fatalf("vzdump lxc/201 task = %+v", st)
+	}
+	code, _ = doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/storage/local/content?content=backup&vmid=201", authHeader, &contentEnv)
+	if code != http.StatusOK || len(contentEnv.Data) != 1 {
+		t.Fatalf("local content for lxc/201 after vzdump = %+v (code=%d)", contentEnv.Data, code)
+	}
+	if contentEnv.Data[0].Format != "tar.gz" || !strings.HasPrefix(contentEnv.Data[0].VolID, "local:backup/vzdump-lxc-201-") || !strings.HasSuffix(contentEnv.Data[0].VolID, ".tar.gz") {
+		t.Fatalf("unexpected lxc/201 backup item: %+v", contentEnv.Data[0])
+	}
+}

@@ -10,13 +10,15 @@ import (
 )
 
 const (
-	minVMID           = 100
-	maxVMID           = 999999999
-	maxVMIDDigits     = 9
-	maxNodeLen        = 63
-	maxSnapshotLen    = 40
-	maxUPIDLen        = 256
-	fingerprintHexLen = 64
+	minVMID            = 100
+	maxVMID            = 999999999
+	maxVMIDDigits      = 9
+	maxNodeLen         = 63
+	maxSnapshotLen     = 40
+	maxSnapshotDescLen = 512
+	maxStorageLen      = 64
+	maxUPIDLen         = 256
+	fingerprintHexLen  = 64
 )
 
 // GuestType identifies the Proxmox virtualization type of a guest.
@@ -51,6 +53,32 @@ const (
 	TimeframeHour RRDTimeframe = "hour"
 	// TimeframeDay requests the 24-hour RRD data window.
 	TimeframeDay RRDTimeframe = "day"
+)
+
+// BackupMode identifies an allowed Proxmox vzdump backup mode.
+type BackupMode string
+
+const (
+	// BackupModeSnapshot performs an online snapshot backup.
+	BackupModeSnapshot BackupMode = "snapshot"
+	// BackupModeSuspend temporarily suspends the guest during backup.
+	BackupModeSuspend BackupMode = "suspend"
+	// BackupModeStop stops the guest during backup.
+	BackupModeStop BackupMode = "stop"
+)
+
+// BackupCompress identifies an allowed Proxmox vzdump compression algorithm.
+type BackupCompress string
+
+const (
+	// BackupCompressZstd compresses backups using zstd.
+	BackupCompressZstd BackupCompress = "zstd"
+	// BackupCompressGzip compresses backups using gzip.
+	BackupCompressGzip BackupCompress = "gzip"
+	// BackupCompressLzo compresses backups using lzo.
+	BackupCompressLzo BackupCompress = "lzo"
+	// BackupCompressNone disables backup compression.
+	BackupCompressNone BackupCompress = "0"
 )
 
 func isASCIILetter(b byte) bool {
@@ -171,10 +199,13 @@ func SanitizeOriginURL(raw string) string {
 }
 
 // ValidateSnapshotName checks that name is 1..40 characters, starts with an ASCII letter,
-// and contains only ASCII letters, digits, underscores, or hyphens.
+// contains only ASCII letters, digits, underscores, or hyphens, and is not reserved ("current").
 func ValidateSnapshotName(name string) error {
 	if len(name) == 0 || len(name) > maxSnapshotLen {
 		return fmt.Errorf("%w: snapshot name length must be 1..%d", ErrInvalidInput, maxSnapshotLen)
+	}
+	if strings.EqualFold(name, "current") {
+		return fmt.Errorf("%w: snapshot name %q is reserved", ErrInvalidInput, name)
 	}
 	if !isASCIILetter(name[0]) {
 		return fmt.Errorf("%w: snapshot name must start with an ASCII letter", ErrInvalidInput)
@@ -186,6 +217,59 @@ func ValidateSnapshotName(name string) error {
 		}
 	}
 	return nil
+}
+
+// ValidateSnapshotDescription checks that a snapshot description is at most 512 bytes
+// and contains no NUL bytes. Empty descriptions are allowed.
+func ValidateSnapshotDescription(desc string) error {
+	if len(desc) > maxSnapshotDescLen {
+		return fmt.Errorf("%w: snapshot description length must be <= %d", ErrInvalidInput, maxSnapshotDescLen)
+	}
+	if strings.ContainsRune(desc, '\x00') {
+		return fmt.Errorf("%w: snapshot description cannot contain NUL byte", ErrInvalidInput)
+	}
+	return nil
+}
+
+// ValidateStorageName checks that storage is 1..64 characters, starts with an ASCII letter,
+// contains only ASCII letters, digits, underscores, dots, or hyphens, and contains no "..".
+func ValidateStorageName(storage string) error {
+	if len(storage) == 0 || len(storage) > maxStorageLen {
+		return fmt.Errorf("%w: storage name length must be 1..%d", ErrInvalidInput, maxStorageLen)
+	}
+	if !isASCIILetter(storage[0]) {
+		return fmt.Errorf("%w: storage name must start with an ASCII letter", ErrInvalidInput)
+	}
+	if strings.Contains(storage, "..") {
+		return fmt.Errorf("%w: storage name cannot contain \"..\"", ErrInvalidInput)
+	}
+	for i := 1; i < len(storage); i++ {
+		b := storage[i]
+		if !isASCIILetter(b) && !isASCIIDigit(b) && b != '_' && b != '.' && b != '-' {
+			return fmt.Errorf("%w: storage name contains invalid character", ErrInvalidInput)
+		}
+	}
+	return nil
+}
+
+// ValidateBackupMode checks that mode is an allowlisted Proxmox backup mode.
+func ValidateBackupMode(mode BackupMode) error {
+	switch mode {
+	case BackupModeSnapshot, BackupModeSuspend, BackupModeStop:
+		return nil
+	default:
+		return fmt.Errorf("%w: unsupported backup mode %q", ErrInvalidInput, mode)
+	}
+}
+
+// ValidateBackupCompress checks that compress is empty or an allowlisted Proxmox compression option.
+func ValidateBackupCompress(compress BackupCompress) error {
+	switch compress {
+	case "", BackupCompressZstd, BackupCompressGzip, BackupCompressLzo, BackupCompressNone:
+		return nil
+	default:
+		return fmt.Errorf("%w: unsupported backup compression %q", ErrInvalidInput, compress)
+	}
 }
 
 // ValidateUPID checks that upid is a safe, well-formed Proxmox task UPID string.

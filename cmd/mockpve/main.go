@@ -37,6 +37,7 @@ const (
 	defaultTaskDelay  = 1500 * time.Millisecond
 	mockNodeName      = "pve"
 	mockPrincipal     = "labdeck@pve!mock"
+	maxFormBodyBytes  = 64 * 1024
 )
 
 type apiEnvelope struct {
@@ -194,31 +195,66 @@ type guestConfig struct {
 	features     string
 }
 
+type snapshotItem struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	SnapTime    int64  `json:"snaptime,omitempty"`
+	Parent      string `json:"parent,omitempty"`
+	VMState     int    `json:"vmstate,omitempty"`
+}
+
+type nodeStorage struct {
+	Storage      string  `json:"storage"`
+	Type         string  `json:"type"`
+	Content      string  `json:"content"`
+	Active       int     `json:"active"`
+	Enabled      int     `json:"enabled"`
+	Shared       int     `json:"shared,omitempty"`
+	Avail        int64   `json:"avail"`
+	Used         int64   `json:"used"`
+	Total        int64   `json:"total"`
+	UsedFraction float64 `json:"used_fraction,omitempty"`
+}
+
+type storageContentItem struct {
+	VolID     string `json:"volid"`
+	Content   string `json:"content"`
+	Format    string `json:"format"`
+	Size      int64  `json:"size"`
+	CTime     int64  `json:"ctime"`
+	VMID      int    `json:"vmid,omitempty"`
+	Notes     string `json:"notes"`
+	Protected int    `json:"protected"`
+	Subtype   string `json:"subtype,omitempty"`
+}
+
 type guestState struct {
-	guestType   string
-	vmid        int
-	name        string
-	status      string
-	tags        string
-	template    int
-	agent       int
-	cpu         float64
-	maxCPU      int
-	mem         int64
-	maxMem      int64
-	disk        int64
-	maxDisk     int64
-	uptime      int64
-	pid         int
-	netIn       int64
-	netOut      int64
-	diskRead    int64
-	diskWrite   int64
-	baseCPU     float64
-	baseMem     int64
-	config      guestConfig
-	agentIfaces []qemuAgentInterface
-	lxcIfaces   []lxcInterface
+	guestType     string
+	vmid          int
+	name          string
+	status        string
+	tags          string
+	template      int
+	agent         int
+	cpu           float64
+	maxCPU        int
+	mem           int64
+	maxMem        int64
+	disk          int64
+	maxDisk       int64
+	uptime        int64
+	pid           int
+	netIn         int64
+	netOut        int64
+	diskRead      int64
+	diskWrite     int64
+	baseCPU       float64
+	baseMem       int64
+	config        guestConfig
+	agentIfaces   []qemuAgentInterface
+	lxcIfaces     []lxcInterface
+	snapshots     []snapshotItem
+	currentParent string
 }
 
 type taskState struct {
@@ -236,21 +272,24 @@ type taskState struct {
 }
 
 type mockServer struct {
-	mu          sync.Mutex
-	delay       time.Duration
-	expectedHdr string
-	tokenID     string
-	node        resourceItem
-	storage     resourceItem
-	guests      map[string]*guestState
-	guestOrder  []string
-	tasks       []*taskState
-	tasksByUPID map[string]*taskState
-	nextPID     int
-	wg          sync.WaitGroup
-	shutdownCh  chan struct{}
-	closeOnce   sync.Once
-	logger      *slog.Logger
+	mu             sync.Mutex
+	delay          time.Duration
+	expectedHdr    string
+	tokenID        string
+	node           resourceItem
+	storage        resourceItem
+	storages       map[string]nodeStorage
+	storageOrder   []string
+	storageContent map[string][]storageContentItem
+	guests         map[string]*guestState
+	guestOrder     []string
+	tasks          []*taskState
+	tasksByUPID    map[string]*taskState
+	nextPID        int
+	wg             sync.WaitGroup
+	shutdownCh     chan struct{}
+	closeOnce      sync.Once
+	logger         *slog.Logger
 }
 
 func newMockServer(tokenID, secret string, delay time.Duration, logger *slog.Logger) *mockServer {
@@ -313,6 +352,22 @@ func newMockServer(tokenID, secret string, delay time.Duration, logger *slog.Log
 					},
 				},
 			},
+			snapshots: []snapshotItem{
+				{
+					Name:        "baseline",
+					Description: "Initial Ubuntu 24.04 setup",
+					SnapTime:    now - 3*86400,
+					Parent:      "",
+				},
+				{
+					Name:        "before-upgrade",
+					Description: "Pre-kernel upgrade checkpoint",
+					SnapTime:    now - 6*3600,
+					Parent:      "baseline",
+					VMState:     1,
+				},
+			},
+			currentParent: "before-upgrade",
 		},
 		{
 			guestType: "qemu",
@@ -407,6 +462,15 @@ func newMockServer(tokenID, secret string, delay time.Duration, logger *slog.Log
 				onboot:       1,
 			},
 			lxcIfaces: newLXCInterfaces("bc:24:11:20:00:01", "10.10.10.53", 24, "2001:db8:10::53", 64),
+			snapshots: []snapshotItem{
+				{
+					Name:        "clean-install",
+					Description: "Fresh Pi-hole installation",
+					SnapTime:    now - 5*86400,
+					Parent:      "",
+				},
+			},
+			currentParent: "clean-install",
 		},
 		{
 			guestType: "lxc",
@@ -522,6 +586,73 @@ func newMockServer(tokenID, secret string, delay time.Duration, logger *slog.Log
 		hist2.upid: hist2,
 	}
 
+	storages := map[string]nodeStorage{
+		"local": {
+			Storage:      "local",
+			Type:         "dir",
+			Content:      "backup,iso,vztmpl",
+			Active:       1,
+			Enabled:      1,
+			Shared:       0,
+			Avail:        75161927680,
+			Used:         32212254720,
+			Total:        107374182400,
+			UsedFraction: 0.3,
+		},
+		"nas-backups": {
+			Storage:      "nas-backups",
+			Type:         "nfs",
+			Content:      "backup",
+			Active:       1,
+			Enabled:      1,
+			Shared:       1,
+			Avail:        1649267441664,
+			Used:         549755813888,
+			Total:        2199023255552,
+			UsedFraction: 0.25,
+		},
+	}
+	storageOrder := []string{"local", "nas-backups"}
+	storageContent := map[string][]storageContentItem{
+		"local": {
+			{
+				VolID:     "local:backup/vzdump-qemu-100-2026_12_15-02_00_00.vma.zst",
+				Content:   "backup",
+				Format:    "vma.zst",
+				Size:      4294967296,
+				CTime:     now - 2*86400,
+				VMID:      100,
+				Notes:     "ubuntu-app pre-upgrade backup",
+				Protected: 1,
+				Subtype:   "qemu",
+			},
+			{
+				VolID:     "local:backup/vzdump-lxc-200-2026_12_16-03_00_00.tar.zst",
+				Content:   "backup",
+				Format:    "tar.zst",
+				Size:      536870912,
+				CTime:     now - 86400,
+				VMID:      200,
+				Notes:     "pihole nightly backup",
+				Protected: 0,
+				Subtype:   "lxc",
+			},
+		},
+		"nas-backups": {
+			{
+				VolID:     "nas-backups:backup/vzdump-qemu-100-2026_12_10-02_00_00.vma.zst",
+				Content:   "backup",
+				Format:    "vma.zst",
+				Size:      4160749568,
+				CTime:     now - 7*86400,
+				VMID:      100,
+				Notes:     "ubuntu-app weekly offsite backup",
+				Protected: 0,
+				Subtype:   "qemu",
+			},
+		},
+	}
+
 	return &mockServer{
 		delay:       delay,
 		expectedHdr: "PVEAPIToken=" + tokenID + "=" + secret,
@@ -549,13 +680,16 @@ func newMockServer(tokenID, secret string, delay time.Duration, logger *slog.Log
 			Disk:    42949672960,
 			MaxDisk: 214748364800,
 		},
-		guests:      guestMap,
-		guestOrder:  guestOrder,
-		tasks:       tasks,
-		tasksByUPID: tasksByUPID,
-		nextPID:     60000,
-		shutdownCh:  make(chan struct{}),
-		logger:      logger,
+		storages:       storages,
+		storageOrder:   storageOrder,
+		storageContent: storageContent,
+		guests:         guestMap,
+		guestOrder:     guestOrder,
+		tasks:          tasks,
+		tasksByUPID:    tasksByUPID,
+		nextPID:        60000,
+		shutdownCh:     make(chan struct{}),
+		logger:         logger,
 	}
 }
 
@@ -577,6 +711,13 @@ func (s *mockServer) handler() http.Handler {
 	mux.HandleFunc("GET /api2/json/nodes/{node}/qemu/{vmid}/agent/network-get-interfaces", s.handleQEMUAgentInterfaces)
 	mux.HandleFunc("GET /api2/json/nodes/{node}/lxc/{vmid}/interfaces", s.handleLXCInterfaces)
 	mux.HandleFunc("POST /api2/json/nodes/{node}/{type}/{vmid}/status/{action}", s.handlePowerAction)
+	mux.HandleFunc("GET /api2/json/nodes/{node}/{type}/{vmid}/snapshot", s.handleSnapshotList)
+	mux.HandleFunc("POST /api2/json/nodes/{node}/{type}/{vmid}/snapshot", s.handleSnapshotCreate)
+	mux.HandleFunc("POST /api2/json/nodes/{node}/{type}/{vmid}/snapshot/{snapname}/rollback", s.handleSnapshotRollback)
+	mux.HandleFunc("DELETE /api2/json/nodes/{node}/{type}/{vmid}/snapshot/{snapname}", s.handleSnapshotDelete)
+	mux.HandleFunc("GET /api2/json/nodes/{node}/storage", s.handleNodeStorage)
+	mux.HandleFunc("GET /api2/json/nodes/{node}/storage/{storage}/content", s.handleStorageContent)
+	mux.HandleFunc("POST /api2/json/nodes/{node}/vzdump", s.handleVZDump)
 	mux.HandleFunc("GET /api2/json/nodes/{node}/tasks/{upid}/status", s.handleTaskStatus)
 	mux.HandleFunc("GET /api2/json/nodes/{node}/tasks/{upid}/log", s.handleTaskLog)
 	mux.HandleFunc("/api2/json/", s.handleNotFound)
@@ -849,29 +990,9 @@ func (s *mockServer) handlePowerAction(w http.ResponseWriter, r *http.Request) {
 	}
 
 	taskType := actionTaskType(guestType, action)
-	now := time.Now().Unix()
-	s.nextPID++
-	pid := s.nextPID
-	upid := fmt.Sprintf("UPID:%s:%08X:%08X:%08X:%s:%d:%s:",
-		mockNodeName, pid, pid*17, now, taskType, vmid, s.tokenID)
-
 	label := guestLabel(guestType, vmid)
-	t := &taskState{
-		upid:      upid,
-		node:      mockNodeName,
-		pid:       pid,
-		taskType:  taskType,
-		id:        strconv.Itoa(vmid),
-		user:      s.tokenID,
-		status:    "running",
-		startTime: now,
-		logs: []taskLogEntry{
-			{LineNumber: 1, Text: actionStartMessage(action, label)},
-		},
-	}
-	s.tasks = append(s.tasks, t)
-	s.tasksByUPID[upid] = t
-	delay := s.delay
+	t, delay := s.createTaskLocked(taskType, strconv.Itoa(vmid), actionStartMessage(action, label))
+	upid := t.upid
 	s.mu.Unlock()
 
 	if s.logger != nil {
@@ -886,6 +1007,517 @@ func (s *mockServer) handlePowerAction(w http.ResponseWriter, r *http.Request) {
 	go s.runPowerTask(key, label, action, t, delay)
 
 	writeJSONData(w, http.StatusOK, upid)
+}
+
+func (s *mockServer) createTaskLocked(taskType, id, initialLog string) (*taskState, time.Duration) {
+	now := time.Now().Unix()
+	s.nextPID++
+	pid := s.nextPID
+	upid := fmt.Sprintf("UPID:%s:%08X:%08X:%08X:%s:%s:%s:",
+		mockNodeName, pid, pid*17, now, taskType, id, s.tokenID)
+
+	t := &taskState{
+		upid:      upid,
+		node:      mockNodeName,
+		pid:       pid,
+		taskType:  taskType,
+		id:        id,
+		user:      s.tokenID,
+		status:    "running",
+		startTime: now,
+		logs: []taskLogEntry{
+			{LineNumber: 1, Text: initialLog},
+		},
+	}
+	s.tasks = append(s.tasks, t)
+	s.tasksByUPID[upid] = t
+	return t, s.delay
+}
+
+func (s *mockServer) handleSnapshotList(w http.ResponseWriter, r *http.Request) {
+	key, ok := s.parseGuestTarget(w, r.PathValue("node"), r.PathValue("type"), r.PathValue("vmid"))
+	if !ok {
+		return
+	}
+
+	s.mu.Lock()
+	g, exists := s.guests[key]
+	if !exists {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusNotFound, "guest not found")
+		return
+	}
+	out := make([]snapshotItem, 0, len(g.snapshots)+1)
+	out = append(out, g.snapshots...)
+	out = append(out, snapshotItem{
+		Name:        "current",
+		Description: "You are here!",
+		Parent:      g.currentParent,
+	})
+	s.mu.Unlock()
+
+	writeJSONData(w, http.StatusOK, out)
+}
+
+func (s *mockServer) handleSnapshotCreate(w http.ResponseWriter, r *http.Request) {
+	guestType := r.PathValue("type")
+	key, ok := s.parseGuestTarget(w, r.PathValue("node"), guestType, r.PathValue("vmid"))
+	if !ok {
+		return
+	}
+
+	if r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, maxFormBodyBytes)
+	}
+	if err := r.ParseForm(); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid form data")
+		return
+	}
+
+	snapname := r.FormValue("snapname")
+	if err := validateSnapshotName(snapname); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	description := r.FormValue("description")
+	if len(description) > 512 {
+		writeJSONError(w, http.StatusBadRequest, "snapshot description exceeds 512 characters")
+		return
+	}
+	vmstateRaw := strings.TrimSpace(r.FormValue("vmstate"))
+	vmstate := 0
+	switch vmstateRaw {
+	case "", "0", "false":
+	case "1", "true":
+		if guestType == "qemu" {
+			vmstate = 1
+		}
+	default:
+		writeJSONError(w, http.StatusBadRequest, "invalid vmstate parameter")
+		return
+	}
+
+	s.mu.Lock()
+	g, exists := s.guests[key]
+	if !exists {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusNotFound, "guest not found")
+		return
+	}
+	if g.template == 1 {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusBadRequest, "cannot snapshot template")
+		return
+	}
+	if findSnapshotIndex(g.snapshots, snapname) >= 0 {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusBadRequest, "snapshot already exists")
+		return
+	}
+
+	label := guestLabel(guestType, g.vmid)
+	taskType := actionTaskType(guestType, "snapshot")
+	t, delay := s.createTaskLocked(taskType, strconv.Itoa(g.vmid), fmt.Sprintf("creating snapshot %q for %s", snapname, label))
+	s.mu.Unlock()
+
+	s.wg.Add(1)
+	go s.runSnapshotCreateTask(key, label, snapname, description, vmstate, t, delay)
+
+	writeJSONData(w, http.StatusOK, t.upid)
+}
+
+func (s *mockServer) runSnapshotCreateTask(key, label, snapname, description string, vmstate int, t *taskState, delay time.Duration) {
+	defer s.wg.Done()
+	if !s.waitOrShutdown(delay) {
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	g, ok := s.guests[key]
+	if !ok {
+		finishTaskError(t, label+" not found")
+		return
+	}
+	if findSnapshotIndex(g.snapshots, snapname) >= 0 {
+		finishTaskError(t, fmt.Sprintf("snapshot %q already exists", snapname))
+		return
+	}
+	g.snapshots = append(g.snapshots, snapshotItem{
+		Name:        snapname,
+		Description: description,
+		SnapTime:    time.Now().Unix(),
+		Parent:      g.currentParent,
+		VMState:     vmstate,
+	})
+	g.currentParent = snapname
+	t.logs = append(t.logs, taskLogEntry{
+		LineNumber: len(t.logs) + 1,
+		Text:       fmt.Sprintf("snapshot %q created", snapname),
+	})
+	finishTaskOK(t)
+}
+
+func (s *mockServer) handleSnapshotRollback(w http.ResponseWriter, r *http.Request) {
+	guestType := r.PathValue("type")
+	key, ok := s.parseGuestTarget(w, r.PathValue("node"), guestType, r.PathValue("vmid"))
+	if !ok {
+		return
+	}
+	snapname := r.PathValue("snapname")
+	if err := validateSnapshotName(snapname); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	s.mu.Lock()
+	g, exists := s.guests[key]
+	if !exists {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusNotFound, "guest not found")
+		return
+	}
+	if g.template == 1 {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusBadRequest, "cannot rollback template")
+		return
+	}
+	if findSnapshotIndex(g.snapshots, snapname) < 0 {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusNotFound, "snapshot not found")
+		return
+	}
+
+	label := guestLabel(guestType, g.vmid)
+	taskType := actionTaskType(guestType, "rollback")
+	t, delay := s.createTaskLocked(taskType, strconv.Itoa(g.vmid), fmt.Sprintf("rolling back %s to snapshot %q", label, snapname))
+	s.mu.Unlock()
+
+	s.wg.Add(1)
+	go s.runSnapshotRollbackTask(key, label, snapname, t, delay)
+
+	writeJSONData(w, http.StatusOK, t.upid)
+}
+
+func (s *mockServer) runSnapshotRollbackTask(key, label, snapname string, t *taskState, delay time.Duration) {
+	defer s.wg.Done()
+	if !s.waitOrShutdown(delay) {
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	g, ok := s.guests[key]
+	if !ok {
+		finishTaskError(t, label+" not found")
+		return
+	}
+	if findSnapshotIndex(g.snapshots, snapname) < 0 {
+		finishTaskError(t, fmt.Sprintf("snapshot %q does not exist", snapname))
+		return
+	}
+	g.currentParent = snapname
+	t.logs = append(t.logs, taskLogEntry{
+		LineNumber: len(t.logs) + 1,
+		Text:       fmt.Sprintf("rollback to %q complete", snapname),
+	})
+	finishTaskOK(t)
+}
+
+func (s *mockServer) handleSnapshotDelete(w http.ResponseWriter, r *http.Request) {
+	guestType := r.PathValue("type")
+	key, ok := s.parseGuestTarget(w, r.PathValue("node"), guestType, r.PathValue("vmid"))
+	if !ok {
+		return
+	}
+	snapname := r.PathValue("snapname")
+	if err := validateSnapshotName(snapname); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	s.mu.Lock()
+	g, exists := s.guests[key]
+	if !exists {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusNotFound, "guest not found")
+		return
+	}
+	if g.template == 1 {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusBadRequest, "cannot delete snapshot on template")
+		return
+	}
+	if findSnapshotIndex(g.snapshots, snapname) < 0 {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusNotFound, "snapshot not found")
+		return
+	}
+
+	label := guestLabel(guestType, g.vmid)
+	taskType := actionTaskType(guestType, "delsnapshot")
+	t, delay := s.createTaskLocked(taskType, strconv.Itoa(g.vmid), fmt.Sprintf("deleting snapshot %q on %s", snapname, label))
+	s.mu.Unlock()
+
+	s.wg.Add(1)
+	go s.runSnapshotDeleteTask(key, label, snapname, t, delay)
+
+	writeJSONData(w, http.StatusOK, t.upid)
+}
+
+func (s *mockServer) runSnapshotDeleteTask(key, label, snapname string, t *taskState, delay time.Duration) {
+	defer s.wg.Done()
+	if !s.waitOrShutdown(delay) {
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	g, ok := s.guests[key]
+	if !ok {
+		finishTaskError(t, label+" not found")
+		return
+	}
+	idx := findSnapshotIndex(g.snapshots, snapname)
+	if idx < 0 {
+		finishTaskError(t, fmt.Sprintf("snapshot %q does not exist", snapname))
+		return
+	}
+	deletedParent := g.snapshots[idx].Parent
+	g.snapshots = append(g.snapshots[:idx], g.snapshots[idx+1:]...)
+	for i := range g.snapshots {
+		if g.snapshots[i].Parent == snapname {
+			g.snapshots[i].Parent = deletedParent
+		}
+	}
+	if g.currentParent == snapname {
+		g.currentParent = deletedParent
+	}
+	t.logs = append(t.logs, taskLogEntry{
+		LineNumber: len(t.logs) + 1,
+		Text:       fmt.Sprintf("snapshot %q deleted", snapname),
+	})
+	finishTaskOK(t)
+}
+
+func (s *mockServer) handleNodeStorage(w http.ResponseWriter, r *http.Request) {
+	node := r.PathValue("node")
+	if node != mockNodeName {
+		writeJSONError(w, http.StatusNotFound, "node not found")
+		return
+	}
+	contentFilter := strings.TrimSpace(r.URL.Query().Get("content"))
+
+	s.mu.Lock()
+	out := make([]nodeStorage, 0, len(s.storageOrder))
+	for _, name := range s.storageOrder {
+		st := s.storages[name]
+		if contentFilter != "" && !storageSupportsContent(st.Content, contentFilter) {
+			continue
+		}
+		out = append(out, st)
+	}
+	s.mu.Unlock()
+
+	writeJSONData(w, http.StatusOK, out)
+}
+
+func (s *mockServer) handleStorageContent(w http.ResponseWriter, r *http.Request) {
+	node := r.PathValue("node")
+	storageName := r.PathValue("storage")
+	if node != mockNodeName {
+		writeJSONError(w, http.StatusNotFound, "node not found")
+		return
+	}
+	contentFilter := strings.TrimSpace(r.URL.Query().Get("content"))
+	rawVMID := strings.TrimSpace(r.URL.Query().Get("vmid"))
+	var filterVMID int
+	if rawVMID != "" {
+		vmid, err := parsePositiveVMID(rawVMID)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		filterVMID = vmid
+	}
+
+	s.mu.Lock()
+	if _, exists := s.storages[storageName]; !exists {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusNotFound, "storage not found")
+		return
+	}
+	items := s.storageContent[storageName]
+	out := make([]storageContentItem, 0, len(items))
+	for _, item := range items {
+		if contentFilter != "" && item.Content != contentFilter {
+			continue
+		}
+		if filterVMID != 0 && item.VMID != filterVMID {
+			continue
+		}
+		out = append(out, item)
+	}
+	s.mu.Unlock()
+
+	writeJSONData(w, http.StatusOK, out)
+}
+
+func (s *mockServer) handleVZDump(w http.ResponseWriter, r *http.Request) {
+	node := r.PathValue("node")
+	if node != mockNodeName {
+		writeJSONError(w, http.StatusNotFound, "node not found")
+		return
+	}
+
+	if r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, maxFormBodyBytes)
+	}
+	if err := r.ParseForm(); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid form data")
+		return
+	}
+
+	vmid, err := parsePositiveVMID(strings.TrimSpace(r.FormValue("vmid")))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	storageName := strings.TrimSpace(r.FormValue("storage"))
+	if storageName == "" {
+		writeJSONError(w, http.StatusBadRequest, "storage is required")
+		return
+	}
+	mode := strings.TrimSpace(r.FormValue("mode"))
+	switch mode {
+	case "snapshot", "suspend", "stop":
+	default:
+		writeJSONError(w, http.StatusBadRequest, "invalid backup mode")
+		return
+	}
+	compress := strings.TrimSpace(r.FormValue("compress"))
+	switch compress {
+	case "", "zstd", "gzip", "lzo", "0":
+	default:
+		writeJSONError(w, http.StatusBadRequest, "invalid compress parameter")
+		return
+	}
+	effCompress := compress
+	if effCompress == "" {
+		effCompress = "zstd"
+	}
+
+	s.mu.Lock()
+	st, stExists := s.storages[storageName]
+	if !stExists {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusNotFound, "storage not found")
+		return
+	}
+	if !storageSupportsContent(st.Content, "backup") {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusBadRequest, "storage does not support backup content")
+		return
+	}
+	g, gExists := s.findGuestByVMIDLocked(vmid)
+	if !gExists {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusNotFound, "guest not found")
+		return
+	}
+	if g.template == 1 {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusBadRequest, "cannot back up template")
+		return
+	}
+
+	key := guestKey(g.guestType, g.vmid)
+	label := guestLabel(g.guestType, g.vmid)
+	initialLog := fmt.Sprintf("INFO: starting new backup job: vzdump %d --storage %s --mode %s --compress %s",
+		vmid, storageName, mode, effCompress)
+	t, delay := s.createTaskLocked("vzdump", strconv.Itoa(vmid), initialLog)
+	s.mu.Unlock()
+
+	s.wg.Add(1)
+	go s.runVZDumpTask(key, label, storageName, mode, effCompress, t, delay)
+
+	writeJSONData(w, http.StatusOK, t.upid)
+}
+
+func (s *mockServer) runVZDumpTask(key, label, storageName, mode, compress string, t *taskState, delay time.Duration) {
+	defer s.wg.Done()
+
+	if delay > 0 {
+		if !s.waitOrShutdown(delay / 2) {
+			return
+		}
+		s.mu.Lock()
+		if g, ok := s.guests[key]; ok {
+			t.logs = append(t.logs,
+				taskLogEntry{LineNumber: len(t.logs) + 1, Text: fmt.Sprintf("INFO: Starting Backup of %s (%s)", label, g.guestType)},
+				taskLogEntry{LineNumber: len(t.logs) + 2, Text: "INFO: status = " + g.status},
+				taskLogEntry{LineNumber: len(t.logs) + 3, Text: "INFO: backup mode: " + mode},
+			)
+		}
+		s.mu.Unlock()
+		if !s.waitOrShutdown(delay - delay/2) {
+			return
+		}
+	} else if !s.waitOrShutdown(delay) {
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	g, ok := s.guests[key]
+	if !ok {
+		finishTaskError(t, label+" not found")
+		return
+	}
+	if _, stOK := s.storages[storageName]; !stOK {
+		finishTaskError(t, "storage "+storageName+" not found")
+		return
+	}
+
+	if len(t.logs) == 1 {
+		t.logs = append(t.logs,
+			taskLogEntry{LineNumber: len(t.logs) + 1, Text: fmt.Sprintf("INFO: Starting Backup of %s (%s)", label, g.guestType)},
+			taskLogEntry{LineNumber: len(t.logs) + 2, Text: "INFO: status = " + g.status},
+			taskLogEntry{LineNumber: len(t.logs) + 3, Text: "INFO: backup mode: " + mode},
+		)
+	}
+
+	format := backupFormat(g.guestType, compress)
+	ctime := time.Now().Unix()
+	filename, volid := s.uniqueBackupVolIDLocked(storageName, g.guestType, g.vmid, format, ctime)
+	size := g.disk / 4
+	if size < 134217728 {
+		size = 134217728
+	}
+
+	s.storageContent[storageName] = append(s.storageContent[storageName], storageContentItem{
+		VolID:     volid,
+		Content:   "backup",
+		Format:    format,
+		Size:      size,
+		CTime:     ctime,
+		VMID:      g.vmid,
+		Notes:     "",
+		Protected: 0,
+		Subtype:   g.guestType,
+	})
+
+	t.logs = append(t.logs,
+		taskLogEntry{LineNumber: len(t.logs) + 1, Text: fmt.Sprintf("INFO: creating vzdump archive '/var/lib/vz/dump/%s'", filename)},
+		taskLogEntry{LineNumber: len(t.logs) + 2, Text: fmt.Sprintf("INFO: archive file size: %.2fGB", float64(size)/(1024*1024*1024))},
+		taskLogEntry{LineNumber: len(t.logs) + 3, Text: fmt.Sprintf("INFO: Finished Backup of %s (00:00:01)", label)},
+		taskLogEntry{LineNumber: len(t.logs) + 4, Text: "INFO: Backup job finished successfully"},
+	)
+	finishTaskOK(t)
 }
 
 func (s *mockServer) runPowerTask(key, label, action string, t *taskState, delay time.Duration) {
@@ -1334,6 +1966,107 @@ func parsePositiveVMID(raw string) (int, error) {
 		return 0, errors.New("invalid vmid")
 	}
 	return vmid, nil
+}
+
+func isASCIILetter(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func isASCIIDigit(b byte) bool {
+	return b >= '0' && b <= '9'
+}
+
+func validateSnapshotName(name string) error {
+	if len(name) == 0 || len(name) > 40 {
+		return errors.New("invalid snapshot name")
+	}
+	if name == "current" {
+		return errors.New("snapshot name cannot be \"current\"")
+	}
+	if !isASCIILetter(name[0]) {
+		return errors.New("invalid snapshot name")
+	}
+	for i := 1; i < len(name); i++ {
+		b := name[i]
+		if !isASCIILetter(b) && !isASCIIDigit(b) && b != '_' && b != '-' {
+			return errors.New("invalid snapshot name")
+		}
+	}
+	return nil
+}
+
+func findSnapshotIndex(snaps []snapshotItem, name string) int {
+	for i := range snaps {
+		if snaps[i].Name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+func storageSupportsContent(storageContent, requested string) bool {
+	supported := make(map[string]struct{})
+	for _, tok := range strings.Split(storageContent, ",") {
+		if trimmed := strings.TrimSpace(tok); trimmed != "" {
+			supported[trimmed] = struct{}{}
+		}
+	}
+	for _, req := range strings.Split(requested, ",") {
+		if trimmed := strings.TrimSpace(req); trimmed != "" {
+			if _, ok := supported[trimmed]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *mockServer) findGuestByVMIDLocked(vmid int) (*guestState, bool) {
+	if g, ok := s.guests[guestKey("qemu", vmid)]; ok {
+		return g, true
+	}
+	if g, ok := s.guests[guestKey("lxc", vmid)]; ok {
+		return g, true
+	}
+	return nil, false
+}
+
+func backupFormat(guestType, compress string) string {
+	base := "vma"
+	if guestType == "lxc" {
+		base = "tar"
+	}
+	switch compress {
+	case "", "zstd":
+		return base + ".zst"
+	case "gzip":
+		return base + ".gz"
+	case "lzo":
+		return base + ".lzo"
+	case "0":
+		return base
+	default:
+		return base + ".zst"
+	}
+}
+
+func (s *mockServer) uniqueBackupVolIDLocked(storageName, guestType string, vmid int, format string, ctime int64) (string, string) {
+	existing := s.storageContent[storageName]
+	for offset := int64(0); ; offset++ {
+		tsStr := time.Unix(ctime+offset, 0).UTC().Format("2006_01_02-15_04_05")
+		filename := fmt.Sprintf("vzdump-%s-%d-%s.%s", guestType, vmid, tsStr, format)
+		volid := storageName + ":backup/" + filename
+		dup := false
+		for _, item := range existing {
+			if item.VolID == volid {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			return filename, volid
+		}
+	}
 }
 
 func writeJSONData(w http.ResponseWriter, statusCode int, data any) {

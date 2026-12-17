@@ -6,6 +6,8 @@ import {
   defaultFilterState,
   filterAndSortGuests,
   formatActionLabel,
+  formatBackupModeLabel,
+  formatBackupVolidName,
   formatByteRate,
   formatBytes,
   formatChartTime,
@@ -17,10 +19,11 @@ import {
   formatUnixTimestamp,
   formatUptime,
   hasActiveFilters,
+  isValidSnapshotName,
   parseFilterState,
   serializeFilterState,
 } from './format.ts';
-import type { FilterState, GuestStatus, GuestSummary, PowerAction } from './types.ts';
+import type { BackupMode, FilterState, GuestStatus, GuestSummary, PowerAction } from './types.ts';
 
 function makeGuest(overrides: Partial<GuestSummary> = {}): GuestSummary {
   return {
@@ -275,6 +278,10 @@ test('formatTaskType maps known Proxmox task types and falls back cleanly', () =
     ['vzdump', 'Backup'],
     ['qmsnapshot', 'Create snapshot'],
     ['qmrollback', 'Rollback snapshot'],
+    ['qmdelsnapshot', 'Delete snapshot'],
+    ['vzsnapshot', 'Create snapshot'],
+    ['vzrollback', 'Rollback snapshot'],
+    ['vzdelsnapshot', 'Delete snapshot'],
   ];
   for (const [type, expected] of known) {
     assert.equal(formatTaskType(type), expected);
@@ -364,4 +371,56 @@ test('formatChartTime formats valid Unix seconds as 24-hour HH:MM and handles in
   const eveningDate = new Date(2026, 5, 15, 21, 45, 0);
   const eveningSec = Math.floor(eveningDate.getTime() / 1000);
   assert.equal(formatChartTime(eveningSec, 'day'), '21:45');
+});
+
+test('isValidSnapshotName enforces server naming rules and rejects reserved current', () => {
+  assert.equal(isValidSnapshotName('a'), true);
+  assert.equal(isValidSnapshotName('pre-upgrade_01'), true);
+  assert.equal(isValidSnapshotName('S' + 'a'.repeat(39)), true);
+
+  assert.equal(isValidSnapshotName(''), false);
+  assert.equal(isValidSnapshotName('   '), false);
+  assert.equal(isValidSnapshotName('1snap'), false);
+  assert.equal(isValidSnapshotName('-snap'), false);
+  assert.equal(isValidSnapshotName('_snap'), false);
+  assert.equal(isValidSnapshotName(' snap'), false);
+  assert.equal(isValidSnapshotName('snap '), false);
+  assert.equal(isValidSnapshotName('snap.1'), false);
+  assert.equal(isValidSnapshotName('snap/1'), false);
+  assert.equal(isValidSnapshotName('S' + 'a'.repeat(40)), false);
+
+  assert.equal(isValidSnapshotName('current'), false);
+  assert.equal(isValidSnapshotName('Current'), false);
+  assert.equal(isValidSnapshotName('CURRENT'), false);
+});
+
+test('formatBackupVolidName extracts clean archive filename or returns em dash', () => {
+  assert.equal(formatBackupVolidName(''), '—');
+  assert.equal(formatBackupVolidName('   '), '—');
+  assert.equal(formatBackupVolidName('local:backup/'), '—');
+  assert.equal(formatBackupVolidName('local:'), '—');
+  assert.equal(
+    formatBackupVolidName('local:backup/vzdump-qemu-100-2026.vma.zst'),
+    'vzdump-qemu-100-2026.vma.zst',
+  );
+  assert.equal(
+    formatBackupVolidName('nas-backup:vzdump-lxc-102-2026.tar.zst'),
+    'vzdump-lxc-102-2026.tar.zst',
+  );
+  assert.equal(formatBackupVolidName('vzdump-qemu-100.vma'), 'vzdump-qemu-100.vma');
+  assert.equal(
+    formatBackupVolidName('pbs:backup/vm/100/2026-12-17T00:00:00Z'),
+    '2026-12-17T00:00:00Z',
+  );
+});
+
+test('formatBackupModeLabel maps all backup modes to display labels', () => {
+  const cases: Array<[BackupMode, string]> = [
+    ['snapshot', 'Snapshot'],
+    ['suspend', 'Suspend'],
+    ['stop', 'Stop'],
+  ];
+  for (const [mode, expected] of cases) {
+    assert.equal(formatBackupModeLabel(mode), expected);
+  }
 });

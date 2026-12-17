@@ -1,11 +1,18 @@
 import type {
+  BackupTaskResponse,
   BulkPowerResponse,
   BulkPowerTarget,
+  CreateBackupRequest,
+  CreateSnapshotRequest,
+  GuestBackupsResponse,
   GuestDetailResponse,
   GuestRRDResponse,
   PowerAction,
   PowerActionResponse,
   RRDTimeframe,
+  SnapshotItem,
+  SnapshotsListResponse,
+  SnapshotTaskResponse,
   TaskItem,
   TaskLogEntry,
   TaskLogResponse,
@@ -149,4 +156,83 @@ export async function fetchTaskLog(
   }`;
   const data = await requestJson<TaskLogResponse>(url, { signal });
   return data.lines ?? [];
+}
+
+function guestBasePath(node: string, type: string, vmid: number): string {
+  return `/api/nodes/${encodeURIComponent(node)}/${encodeURIComponent(type)}/${vmid}`;
+}
+
+/** Fetches the list of snapshots for a QEMU VM or LXC container. */
+export async function fetchSnapshots(
+  node: string,
+  type: string,
+  vmid: number,
+  signal?: AbortSignal,
+): Promise<SnapshotItem[]> {
+  const url = `${guestBasePath(node, type, vmid)}/snapshots`;
+  const data = await requestJson<SnapshotsListResponse>(url, { signal });
+  return data.snapshots ?? [];
+}
+
+/** Creates a new snapshot on a QEMU VM or LXC container. */
+export async function createSnapshot(
+  node: string,
+  type: string,
+  vmid: number,
+  body: CreateSnapshotRequest,
+): Promise<SnapshotTaskResponse> {
+  const url = `${guestBasePath(node, type, vmid)}/snapshots`;
+  return requestJson<SnapshotTaskResponse>(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+/** Rolls back a QEMU VM or LXC container to the named snapshot. */
+export async function rollbackSnapshot(
+  node: string,
+  type: string,
+  vmid: number,
+  snapname: string,
+): Promise<SnapshotTaskResponse> {
+  const url = `${guestBasePath(node, type, vmid)}/snapshots/${encodeURIComponent(snapname)}/rollback`;
+  return requestJson<SnapshotTaskResponse>(url, { method: 'POST' });
+}
+
+/** Deletes the named snapshot from a QEMU VM or LXC container. */
+export async function deleteSnapshot(
+  node: string,
+  type: string,
+  vmid: number,
+  snapname: string,
+): Promise<SnapshotTaskResponse> {
+  const url = `${guestBasePath(node, type, vmid)}/snapshots/${encodeURIComponent(snapname)}`;
+  return requestJson<SnapshotTaskResponse>(url, { method: 'DELETE' });
+}
+
+/** Fetches backup-capable storages and existing backup archives for a guest. */
+export async function fetchGuestBackups(
+  node: string,
+  type: string,
+  vmid: number,
+  signal?: AbortSignal,
+): Promise<GuestBackupsResponse> {
+  const url = `${guestBasePath(node, type, vmid)}/backups`;
+  return requestJson<GuestBackupsResponse>(url, { signal });
+}
+
+/** Starts a vzdump backup task for a QEMU VM or LXC container. */
+export async function createGuestBackup(
+  node: string,
+  type: string,
+  vmid: number,
+  body: CreateBackupRequest,
+): Promise<BackupTaskResponse> {
+  const url = `${guestBasePath(node, type, vmid)}/backups`;
+  return requestJson<BackupTaskResponse>(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
 }

@@ -126,7 +126,7 @@ export interface ToastItem {
 }
 
 export type RRDTimeframe = 'hour' | 'day';
-export type GuestDetailTab = 'overview' | 'tasks';
+export type GuestDetailTab = 'overview' | 'snapshots' | 'backups' | 'tasks';
 export type IPStatus =
   | 'ok'
   | 'stopped'
@@ -241,4 +241,78 @@ export interface RRDPoint {
 export interface GuestRRDResponse {
   timeframe: RRDTimeframe;
   points: RRDPoint[];
+}
+
+export interface SnapshotItem {
+  name: string;
+  description: string;
+  parent: string;
+  snaptime: number;
+  vmstate: boolean;
+  current: boolean;
+}
+
+export interface SnapshotsListResponse {
+  snapshots: SnapshotItem[];
+}
+
+export interface CreateSnapshotRequest {
+  name: string;
+  description?: string;
+  vmstate?: boolean;
+}
+
+export interface SnapshotTaskResponse {
+  upid: string;
+  node: string;
+  type: string;
+  vmid: number;
+  action: 'snapshot_create' | 'snapshot_rollback' | 'snapshot_delete' | string;
+  snapshot: string;
+}
+
+export type BackupMode = 'snapshot' | 'suspend' | 'stop';
+export type BackupCompress = 'zstd' | 'gzip' | 'lzo' | '0';
+
+export interface BackupStorageItem {
+  storage: string;
+  type: string;
+  avail: number;
+  used: number;
+  total: number;
+  active: boolean;
+  enabled: boolean;
+}
+
+export interface BackupArchiveItem {
+  volid: string;
+  storage: string;
+  format: string;
+  size: number;
+  ctime: number;
+  vmid: number;
+  notes: string;
+  protected: boolean;
+}
+
+export interface GuestBackupsResponse {
+  storages: BackupStorageItem[];
+  backups: BackupArchiveItem[];
+  warnings: string[];
+}
+
+export interface CreateBackupRequest {
+  storage: string;
+  mode: BackupMode;
+  compress?: BackupCompress;
+}
+
+export interface BackupTaskResponse {
+  upid: string;
+  node: string;
+  type: string;
+  vmid: number;
+  storage: string;
+  mode: BackupMode;
+  compress: BackupCompress;
 }

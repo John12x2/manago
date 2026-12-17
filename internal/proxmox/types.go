@@ -204,6 +204,54 @@ type NetworkInterface struct {
 	IPs  []IPAddress `json:"ips"`
 }
 
+// SnapshotInfo represents a snapshot entry returned by GET /nodes/{node}/{type}/{vmid}/snapshot.
+type SnapshotInfo struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Parent      string `json:"parent"`
+	SnapTime    int64  `json:"snaptime"`
+	VMState     int    `json:"vmstate"`
+}
+
+// CreateSnapshotParams holds validated inputs for creating a guest snapshot.
+type CreateSnapshotParams struct {
+	Name        string
+	Description string
+	VMState     bool
+}
+
+// StorageInfo represents a storage entry returned by GET /nodes/{node}/storage.
+type StorageInfo struct {
+	Storage string `json:"storage"`
+	Type    string `json:"type"`
+	Content string `json:"content"`
+	Avail   int64  `json:"avail"`
+	Used    int64  `json:"used"`
+	Total   int64  `json:"total"`
+	Active  int    `json:"active"`
+	Enabled int    `json:"enabled"`
+}
+
+// BackupContent represents a backup archive returned by GET /nodes/{node}/storage/{storage}/content.
+type BackupContent struct {
+	VolID     string `json:"volid"`
+	Content   string `json:"content"`
+	Format    string `json:"format"`
+	Size      int64  `json:"size"`
+	CTime     int64  `json:"ctime"`
+	VMID      int    `json:"vmid"`
+	Notes     string `json:"notes"`
+	Protected int    `json:"protected"`
+}
+
+// BackupParams holds validated inputs for triggering a vzdump guest backup.
+type BackupParams struct {
+	VMID     int
+	Storage  string
+	Mode     BackupMode
+	Compress BackupCompress
+}
+
 type parsedDiskEntry struct {
 	rank  int
 	index int

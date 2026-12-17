@@ -37,8 +37,9 @@
   } from './lib/types.ts';
 
   interface PendingConfirmation {
-    action: PowerAction;
-    guests: GuestSummary[];
+    action?: PowerAction;
+    guests?: GuestSummary[];
+    onConfirmAction?: () => void;
     title: string;
     description: string;
     targets: string[];
@@ -403,16 +404,40 @@
     pendingConfirm = buildConfirmation(action, targets);
   }
 
+  function requestGenericConfirm(req: {
+    title: string;
+    description: string;
+    targets?: string[];
+    confirmLabel: string;
+    tone?: 'primary' | 'warn' | 'danger';
+    onConfirm: () => void;
+  }): void {
+    pendingConfirm = {
+      title: req.title,
+      description: req.description,
+      targets: req.targets ?? [],
+      confirmLabel: req.confirmLabel,
+      tone: req.tone ?? 'warn',
+      onConfirmAction: req.onConfirm,
+    };
+  }
+
   function handleConfirmDialog(): void {
     const current = pendingConfirm;
     pendingConfirm = null;
     if (!current) {
       return;
     }
-    if (current.guests.length === 1) {
-      void executeSinglePower(current.guests[0], current.action);
-    } else {
-      void executeBulkPower(current.guests, current.action);
+    if (current.onConfirmAction) {
+      current.onConfirmAction();
+      return;
+    }
+    if (current.guests && current.action) {
+      if (current.guests.length === 1) {
+        void executeSinglePower(current.guests[0], current.action);
+      } else {
+        void executeBulkPower(current.guests, current.action);
+      }
     }
   }
 
@@ -744,6 +769,8 @@
         onBack={navigateToDashboard}
         onTabChange={handleGuestTabChange}
         onPowerAction={handleSinglePowerRequest}
+        onRequestConfirm={requestGenericConfirm}
+        onNotify={pushToast}
         onViewTask={(node, upid) => openTasksDrawer({ node, upid })}
       />
     {:else}

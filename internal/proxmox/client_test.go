@@ -14,6 +14,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math/big"
 	"net/http"
@@ -975,6 +976,444 @@ func TestGuestConfigRRDAndInterfaces(t *testing.T) {
 		if _, err := rc.LXCInterfaces(ctx, "pve", 1); !errors.Is(err, ErrInvalidInput) {
 			t.Fatalf("LXCInterfaces bad vmid = %v, want ErrInvalidInput", err)
 		}
+		if got := hits.Load(); got != 0 {
+			t.Fatalf("invalid inputs triggered %d HTTP requests, want 0", got)
+		}
+	})
+}
+
+func TestSnapshotAndBackupValidation(t *testing.T) {
+	t.Run("ValidateSnapshotName rejects reserved current", func(t *testing.T) {
+		for _, reserved := range []string{"current", "CURRENT", "Current"} {
+			if err := ValidateSnapshotName(reserved); !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("ValidateSnapshotName(%q) error = %v, want ErrInvalidInput", reserved, err)
+			}
+		}
+		if err := ValidateSnapshotName("currently"); err != nil {
+			t.Fatalf("ValidateSnapshotName(currently) unexpected error: %v", err)
+		}
+		if err := ValidateSnapshotName("before-upgrade"); err != nil {
+			t.Fatalf("ValidateSnapshotName(before-upgrade) unexpected error: %v", err)
+		}
+	})
+
+	t.Run("ValidateSnapshotDescription", func(t *testing.T) {
+		valid := []string{"", "Clean base install", strings.Repeat("a", 512)}
+		for _, desc := range valid {
+			if err := ValidateSnapshotDescription(desc); err != nil {
+				t.Fatalf("ValidateSnapshotDescription(%q) unexpected error: %v", desc, err)
+			}
+		}
+		invalid := []string{strings.Repeat("a", 513), "bad\x00desc"}
+		for _, desc := range invalid {
+			if err := ValidateSnapshotDescription(desc); !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("ValidateSnapshotDescription(%q) error = %v, want ErrInvalidInput", desc, err)
+			}
+		}
+	})
+
+	t.Run("ValidateStorageName", func(t *testing.T) {
+		valid := []string{"a", "local", "local-lvm", "nas_backups.1", "A" + strings.Repeat("z0_-.", 12) + "abc"}
+		for _, s := range valid {
+			if err := ValidateStorageName(s); err != nil {
+				t.Fatalf("ValidateStorageName(%q) unexpected error: %v", s, err)
+			}
+		}
+		invalid := []string{
+			"",
+			strings.Repeat("a", 65),
+			"1local",
+			"-local",
+			".local",
+			"_local",
+			"local..bak",
+			"local/bak",
+			"local%2fbak",
+			"local bak",
+		}
+		for _, s := range invalid {
+			if err := ValidateStorageName(s); !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("ValidateStorageName(%q) error = %v, want ErrInvalidInput", s, err)
+			}
+		}
+	})
+
+	t.Run("ValidateBackupMode", func(t *testing.T) {
+		for _, m := range []BackupMode{BackupModeSnapshot, BackupModeSuspend, BackupModeStop} {
+			if err := ValidateBackupMode(m); err != nil {
+				t.Fatalf("ValidateBackupMode(%q) unexpected error: %v", m, err)
+			}
+		}
+		for _, m := range []BackupMode{"", "SNAPSHOT", "live", "snapshot;stop"} {
+			if err := ValidateBackupMode(m); !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("ValidateBackupMode(%q) error = %v, want ErrInvalidInput", m, err)
+			}
+		}
+	})
+
+	t.Run("ValidateBackupCompress", func(t *testing.T) {
+		for _, c := range []BackupCompress{"", BackupCompressZstd, BackupCompressGzip, BackupCompressLzo, BackupCompressNone} {
+			if err := ValidateBackupCompress(c); err != nil {
+				t.Fatalf("ValidateBackupCompress(%q) unexpected error: %v", c, err)
+			}
+		}
+		for _, c := range []BackupCompress{"lz4", "ZSTD", "1", "none"} {
+			if err := ValidateBackupCompress(c); !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("ValidateBackupCompress(%q) error = %v, want ErrInvalidInput", c, err)
+			}
+		}
+	})
+}
+
+func TestSnapshotsAndBackupsClient(t *testing.T) {
+	snapshotsJSON := loadFixture(t, "snapshots.json")
+	storagesJSON := loadFixture(t, "node_storages.json")
+	backupsJSON := loadFixture(t, "storage_backups.json")
+	upidJSON := loadFixture(t, "power_action_upid.json")
+
+	t.Run("Snapshots and write operations", func(t *testing.T) {
+		var sawCreateQEMU, sawCreateLXC, sawRollback, sawDelete bool
+
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api2/json/nodes/pve/qemu/100/snapshot":
+				_, _ = w.Write(snapshotsJSON)
+
+			case r.Method == http.MethodPost && r.URL.Path == "/api2/json/nodes/pve/qemu/100/snapshot":
+				sawCreateQEMU = true
+				if err := r.ParseForm(); err != nil {
+					t.Errorf("ParseForm() error: %v", err)
+				}
+				if got := r.PostForm.Get("snapname"); got != "before-upgrade" {
+					t.Errorf("snapname = %q, want before-upgrade", got)
+				}
+				if got := r.PostForm.Get("description"); got != "Before OS upgrade" {
+					t.Errorf("description = %q, want Before OS upgrade", got)
+				}
+				if got := r.PostForm.Get("vmstate"); got != "1" {
+					t.Errorf("vmstate = %q, want 1 for QEMU", got)
+				}
+				_, _ = w.Write(upidJSON)
+
+			case r.Method == http.MethodPost && r.URL.Path == "/api2/json/nodes/pve/lxc/200/snapshot":
+				sawCreateLXC = true
+				if err := r.ParseForm(); err != nil {
+					t.Errorf("ParseForm() error: %v", err)
+				}
+				if got := r.PostForm.Get("snapname"); got != "baseline" {
+					t.Errorf("snapname = %q, want baseline", got)
+				}
+				if r.PostForm.Has("description") {
+					t.Errorf("unexpected description form param for empty/whitespace description: %q", r.PostForm.Get("description"))
+				}
+				if r.PostForm.Has("vmstate") {
+					t.Errorf("vmstate should be omitted for LXC, got %q", r.PostForm.Get("vmstate"))
+				}
+				_, _ = w.Write(upidJSON)
+
+			case r.Method == http.MethodPost && r.URL.Path == "/api2/json/nodes/pve/qemu/100/snapshot/baseline/rollback":
+				sawRollback = true
+				body, _ := io.ReadAll(r.Body)
+				if len(body) != 0 {
+					t.Errorf("expected empty rollback body, got %q", string(body))
+				}
+				_, _ = w.Write(upidJSON)
+
+			case r.Method == http.MethodDelete && r.URL.Path == "/api2/json/nodes/pve/qemu/100/snapshot/before-upgrade":
+				sawDelete = true
+				if ct := r.Header.Get("Content-Type"); ct != "" {
+					t.Errorf("unexpected Content-Type on DELETE: %q", ct)
+				}
+				body, _ := io.ReadAll(r.Body)
+				if len(body) != 0 {
+					t.Errorf("expected empty DELETE body, got %q", string(body))
+				}
+				_, _ = w.Write(upidJSON)
+
+			default:
+				t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c := newPinnedTestClient(t, srv, false)
+		ctx := context.Background()
+
+		snaps, err := c.Snapshots(ctx, "pve", GuestQEMU, 100)
+		if err != nil {
+			t.Fatalf("Snapshots() error: %v", err)
+		}
+		if len(snaps) != 3 {
+			t.Fatalf("len(Snapshots()) = %d, want 3", len(snaps))
+		}
+		if snaps[0].Name != "baseline" || snaps[0].Parent != "" || snaps[0].SnapTime != 1733900000 ||
+			snaps[0].Description != "Clean base install" || snaps[0].VMState != 0 {
+			t.Fatalf("snaps[0] = %+v", snaps[0])
+		}
+		if snaps[1].Name != "before-upgrade" || snaps[1].Parent != "baseline" || snaps[1].SnapTime != 1733950000 ||
+			snaps[1].Description != "Before OS upgrade" || snaps[1].VMState != 1 {
+			t.Fatalf("snaps[1] = %+v", snaps[1])
+		}
+		if snaps[2].Name != "current" || snaps[2].Parent != "before-upgrade" || snaps[2].Description != "You are here!" {
+			t.Fatalf("snaps[2] = %+v", snaps[2])
+		}
+
+		upid, err := c.CreateSnapshot(ctx, "pve", GuestQEMU, 100, CreateSnapshotParams{
+			Name:        "before-upgrade",
+			Description: "  Before OS upgrade  ",
+			VMState:     true,
+		})
+		if err != nil || upid != testUPID {
+			t.Fatalf("CreateSnapshot(qemu) = (%q, %v), want (%q, nil)", upid, err, testUPID)
+		}
+
+		upid, err = c.CreateSnapshot(ctx, "pve", GuestLXC, 200, CreateSnapshotParams{
+			Name:        "baseline",
+			Description: "   ",
+			VMState:     true,
+		})
+		if err != nil || upid != testUPID {
+			t.Fatalf("CreateSnapshot(lxc) = (%q, %v), want (%q, nil)", upid, err, testUPID)
+		}
+
+		upid, err = c.RollbackSnapshot(ctx, "pve", GuestQEMU, 100, "baseline")
+		if err != nil || upid != testUPID {
+			t.Fatalf("RollbackSnapshot() = (%q, %v), want (%q, nil)", upid, err, testUPID)
+		}
+
+		upid, err = c.DeleteSnapshot(ctx, "pve", GuestQEMU, 100, "before-upgrade")
+		if err != nil || upid != testUPID {
+			t.Fatalf("DeleteSnapshot() = (%q, %v), want (%q, nil)", upid, err, testUPID)
+		}
+
+		if !sawCreateQEMU || !sawCreateLXC || !sawRollback || !sawDelete {
+			t.Fatalf("missing expected requests: createQEMU=%v createLXC=%v rollback=%v delete=%v",
+				sawCreateQEMU, sawCreateLXC, sawRollback, sawDelete)
+		}
+	})
+
+	t.Run("NodeBackupStorages, StorageBackups, and CreateBackup", func(t *testing.T) {
+		var backupCalls atomic.Int32
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api2/json/nodes/pve/storage":
+				if got := r.URL.Query().Get("content"); got != "backup" {
+					t.Errorf("storage query content = %q, want backup", got)
+				}
+				_, _ = w.Write(storagesJSON)
+
+			case r.Method == http.MethodGet && r.URL.Path == "/api2/json/nodes/pve/storage/local/content":
+				q := r.URL.Query()
+				if q.Get("content") != "backup" || q.Get("vmid") != "100" {
+					t.Errorf("storage content query = %v, want content=backup&vmid=100", q)
+				}
+				_, _ = w.Write(backupsJSON)
+
+			case r.Method == http.MethodPost && r.URL.Path == "/api2/json/nodes/pve/vzdump":
+				call := backupCalls.Add(1)
+				if err := r.ParseForm(); err != nil {
+					t.Errorf("ParseForm() error: %v", err)
+				}
+				if r.PostForm.Get("vmid") != "100" || r.PostForm.Get("storage") != "local" {
+					t.Errorf("unexpected vmid/storage form = %v", r.PostForm)
+				}
+				if call == 1 {
+					if r.PostForm.Get("mode") != "snapshot" || r.PostForm.Get("compress") != "zstd" {
+						t.Errorf("call 1 mode/compress = %v, want snapshot/zstd", r.PostForm)
+					}
+				} else {
+					if r.PostForm.Get("mode") != "stop" || r.PostForm.Get("compress") != "gzip" {
+						t.Errorf("call 2 mode/compress = %v, want stop/gzip", r.PostForm)
+					}
+				}
+				_, _ = w.Write(upidJSON)
+
+			default:
+				t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c := newPinnedTestClient(t, srv, false)
+		ctx := context.Background()
+
+		storages, err := c.NodeBackupStorages(ctx, "pve")
+		if err != nil {
+			t.Fatalf("NodeBackupStorages() error: %v", err)
+		}
+		if len(storages) != 2 {
+			t.Fatalf("len(NodeBackupStorages()) = %d, want 2", len(storages))
+		}
+		if storages[0].Storage != "local" || storages[0].Type != "dir" || storages[0].Content != "backup,iso,vztmpl" ||
+			storages[0].Avail != 53687091200 || storages[0].Used != 10737418240 || storages[0].Total != 64424509440 ||
+			storages[0].Active != 1 || storages[0].Enabled != 1 {
+			t.Fatalf("storages[0] = %+v", storages[0])
+		}
+		if storages[1].Storage != "nas-backups" || storages[1].Type != "nfs" || storages[1].Active != 0 || storages[1].Enabled != 1 {
+			t.Fatalf("storages[1] = %+v", storages[1])
+		}
+
+		backups, err := c.StorageBackups(ctx, "pve", "local", 100)
+		if err != nil {
+			t.Fatalf("StorageBackups() error: %v", err)
+		}
+		if len(backups) != 2 {
+			t.Fatalf("len(StorageBackups()) = %d, want 2", len(backups))
+		}
+		if backups[0].VolID != "local:backup/vzdump-qemu-100-2026_12_10-02_00_00.vma.zst" ||
+			backups[0].Format != "vma.zst" || backups[0].Size != 2147483648 ||
+			backups[0].CTime != 1765332000 || backups[0].VMID != 100 ||
+			backups[0].Notes != "Nightly automated backup" || backups[0].Protected != 1 {
+			t.Fatalf("backups[0] = %+v", backups[0])
+		}
+		if backups[1].VolID != "local:backup/vzdump-qemu-100-2026_12_01-02_00_00.vma.zst" || backups[1].Protected != 0 {
+			t.Fatalf("backups[1] = %+v", backups[1])
+		}
+
+		upid, err := c.CreateBackup(ctx, "pve", BackupParams{
+			VMID:    100,
+			Storage: "local",
+			Mode:    BackupModeSnapshot,
+		})
+		if err != nil || upid != testUPID {
+			t.Fatalf("CreateBackup(default compress) = (%q, %v), want (%q, nil)", upid, err, testUPID)
+		}
+
+		upid, err = c.CreateBackup(ctx, "pve", BackupParams{
+			VMID:     100,
+			Storage:  "local",
+			Mode:     BackupModeStop,
+			Compress: BackupCompressGzip,
+		})
+		if err != nil || upid != testUPID {
+			t.Fatalf("CreateBackup(gzip) = (%q, %v), want (%q, nil)", upid, err, testUPID)
+		}
+	})
+
+	t.Run("null data arrays return non-nil empty slices", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data": null}`))
+		}))
+		defer srv.Close()
+
+		c := newPinnedTestClient(t, srv, true)
+		ctx := context.Background()
+
+		snaps, err := c.Snapshots(ctx, "pve", GuestQEMU, 100)
+		if err != nil || snaps == nil || len(snaps) != 0 {
+			t.Fatalf("Snapshots(null) = (%#v, %v), want non-nil empty slice", snaps, err)
+		}
+		storages, err := c.NodeBackupStorages(ctx, "pve")
+		if err != nil || storages == nil || len(storages) != 0 {
+			t.Fatalf("NodeBackupStorages(null) = (%#v, %v), want non-nil empty slice", storages, err)
+		}
+		backups, err := c.StorageBackups(ctx, "pve", "local", 100)
+		if err != nil || backups == nil || len(backups) != 0 {
+			t.Fatalf("StorageBackups(null) = (%#v, %v), want non-nil empty slice", backups, err)
+		}
+	})
+
+	t.Run("read-only mode blocks all snapshot and backup write methods with zero HTTP requests", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+		}))
+		defer srv.Close()
+
+		ro := newPinnedTestClient(t, srv, true)
+		ctx := context.Background()
+
+		if _, err := ro.CreateSnapshot(ctx, "pve", GuestQEMU, 100, CreateSnapshotParams{Name: "snap1"}); !errors.Is(err, ErrReadOnly) {
+			t.Fatalf("CreateSnapshot() error = %v, want ErrReadOnly", err)
+		}
+		if _, err := ro.RollbackSnapshot(ctx, "pve", GuestQEMU, 100, "snap1"); !errors.Is(err, ErrReadOnly) {
+			t.Fatalf("RollbackSnapshot() error = %v, want ErrReadOnly", err)
+		}
+		if _, err := ro.DeleteSnapshot(ctx, "pve", GuestQEMU, 100, "snap1"); !errors.Is(err, ErrReadOnly) {
+			t.Fatalf("DeleteSnapshot() error = %v, want ErrReadOnly", err)
+		}
+		if _, err := ro.CreateBackup(ctx, "pve", BackupParams{VMID: 100, Storage: "local", Mode: BackupModeSnapshot}); !errors.Is(err, ErrReadOnly) {
+			t.Fatalf("CreateBackup() error = %v, want ErrReadOnly", err)
+		}
+
+		if got := hits.Load(); got != 0 {
+			t.Fatalf("read-only writes made %d HTTP requests, want 0", got)
+		}
+	})
+
+	t.Run("invalid inputs rejected before HTTP request", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+		}))
+		defer srv.Close()
+
+		rw := newPinnedTestClient(t, srv, false)
+		ctx := context.Background()
+
+		if _, err := rw.Snapshots(ctx, "../pve", GuestQEMU, 100); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("Snapshots bad node = %v, want ErrInvalidInput", err)
+		}
+		if _, err := rw.Snapshots(ctx, "pve", GuestType("bad"), 100); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("Snapshots bad guestType = %v, want ErrInvalidInput", err)
+		}
+		if _, err := rw.Snapshots(ctx, "pve", GuestQEMU, 99); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("Snapshots bad vmid = %v, want ErrInvalidInput", err)
+		}
+
+		if _, err := rw.CreateSnapshot(ctx, "pve", GuestQEMU, 100, CreateSnapshotParams{Name: "current"}); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("CreateSnapshot reserved current = %v, want ErrInvalidInput", err)
+		}
+		if _, err := rw.CreateSnapshot(ctx, "pve", GuestQEMU, 100, CreateSnapshotParams{Name: "1bad"}); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("CreateSnapshot bad snapname = %v, want ErrInvalidInput", err)
+		}
+		if _, err := rw.CreateSnapshot(ctx, "pve", GuestQEMU, 100, CreateSnapshotParams{Name: "good", Description: strings.Repeat("x", 513)}); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("CreateSnapshot oversized description = %v, want ErrInvalidInput", err)
+		}
+
+		if _, err := rw.RollbackSnapshot(ctx, "pve", GuestQEMU, 100, "CURRENT"); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("RollbackSnapshot reserved CURRENT = %v, want ErrInvalidInput", err)
+		}
+		if _, err := rw.RollbackSnapshot(ctx, "pve", GuestQEMU, 100, "../snap"); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("RollbackSnapshot bad snapname = %v, want ErrInvalidInput", err)
+		}
+
+		if _, err := rw.DeleteSnapshot(ctx, "pve", GuestQEMU, 100, "current"); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("DeleteSnapshot reserved current = %v, want ErrInvalidInput", err)
+		}
+		if _, err := rw.DeleteSnapshot(ctx, "pve", GuestQEMU, 100, "snap/1"); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("DeleteSnapshot bad snapname = %v, want ErrInvalidInput", err)
+		}
+
+		if _, err := rw.NodeBackupStorages(ctx, "pve/bad"); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("NodeBackupStorages bad node = %v, want ErrInvalidInput", err)
+		}
+
+		if _, err := rw.StorageBackups(ctx, "pve", "local..bad", 100); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("StorageBackups bad storage = %v, want ErrInvalidInput", err)
+		}
+		if _, err := rw.StorageBackups(ctx, "pve", "local", 50); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("StorageBackups bad vmid = %v, want ErrInvalidInput", err)
+		}
+
+		if _, err := rw.CreateBackup(ctx, "pve", BackupParams{VMID: 99, Storage: "local", Mode: BackupModeSnapshot}); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("CreateBackup bad vmid = %v, want ErrInvalidInput", err)
+		}
+		if _, err := rw.CreateBackup(ctx, "pve", BackupParams{VMID: 100, Storage: "1bad", Mode: BackupModeSnapshot}); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("CreateBackup bad storage = %v, want ErrInvalidInput", err)
+		}
+		if _, err := rw.CreateBackup(ctx, "pve", BackupParams{VMID: 100, Storage: "local", Mode: BackupMode("invalid")}); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("CreateBackup bad mode = %v, want ErrInvalidInput", err)
+		}
+		if _, err := rw.CreateBackup(ctx, "pve", BackupParams{VMID: 100, Storage: "local", Mode: BackupModeSnapshot, Compress: BackupCompress("lz4")}); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("CreateBackup bad compress = %v, want ErrInvalidInput", err)
+		}
+
 		if got := hits.Load(); got != 0 {
 			t.Fatalf("invalid inputs triggered %d HTTP requests, want 0", got)
 		}

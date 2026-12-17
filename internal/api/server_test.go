@@ -716,19 +716,28 @@ type powerCall struct {
 }
 
 type mockProxmoxController struct {
-	mu            sync.Mutex
-	baseURL       string
-	powerCalls    []powerCall
-	powerFn       func(ctx context.Context, node string, guestType proxmox.GuestType, vmid int, action proxmox.PowerAction) (string, error)
-	clusterTasks  []proxmox.ClusterTask
-	tasksErr      error
-	taskStatusFn  func(ctx context.Context, node, upid string) (proxmox.TaskStatus, error)
-	taskLogFn     func(ctx context.Context, node, upid string, start, limit int) ([]proxmox.TaskLogEntry, error)
-	guestStatusFn func(ctx context.Context, node string, guestType proxmox.GuestType, vmid int) (proxmox.GuestStatus, error)
-	guestConfigFn func(ctx context.Context, node string, guestType proxmox.GuestType, vmid int) (proxmox.GuestConfig, error)
-	guestRRDFn    func(ctx context.Context, node string, guestType proxmox.GuestType, vmid int, timeframe proxmox.RRDTimeframe) ([]proxmox.RRDPoint, error)
-	qemuIfacesFn  func(ctx context.Context, node string, vmid int) ([]proxmox.NetworkInterface, error)
-	lxcIfacesFn   func(ctx context.Context, node string, vmid int) ([]proxmox.NetworkInterface, error)
+	mu                   sync.Mutex
+	baseURL              string
+	powerCalls           []powerCall
+	powerFn              func(ctx context.Context, node string, guestType proxmox.GuestType, vmid int, action proxmox.PowerAction) (string, error)
+	clusterTasks         []proxmox.ClusterTask
+	tasksErr             error
+	taskStatusFn         func(ctx context.Context, node, upid string) (proxmox.TaskStatus, error)
+	taskLogFn            func(ctx context.Context, node, upid string, start, limit int) ([]proxmox.TaskLogEntry, error)
+	guestStatusFn        func(ctx context.Context, node string, guestType proxmox.GuestType, vmid int) (proxmox.GuestStatus, error)
+	guestConfigFn        func(ctx context.Context, node string, guestType proxmox.GuestType, vmid int) (proxmox.GuestConfig, error)
+	guestRRDFn           func(ctx context.Context, node string, guestType proxmox.GuestType, vmid int, timeframe proxmox.RRDTimeframe) ([]proxmox.RRDPoint, error)
+	qemuIfacesFn         func(ctx context.Context, node string, vmid int) ([]proxmox.NetworkInterface, error)
+	lxcIfacesFn          func(ctx context.Context, node string, vmid int) ([]proxmox.NetworkInterface, error)
+	snapshotsFn          func(ctx context.Context, node string, guestType proxmox.GuestType, vmid int) ([]proxmox.SnapshotInfo, error)
+	createSnapshotFn     func(ctx context.Context, node string, guestType proxmox.GuestType, vmid int, params proxmox.CreateSnapshotParams) (string, error)
+	rollbackSnapshotFn   func(ctx context.Context, node string, guestType proxmox.GuestType, vmid int, snapname string) (string, error)
+	deleteSnapshotFn     func(ctx context.Context, node string, guestType proxmox.GuestType, vmid int, snapname string) (string, error)
+	nodeBackupStoragesFn func(ctx context.Context, node string) ([]proxmox.StorageInfo, error)
+	storageBackupsFn     func(ctx context.Context, node, storage string, vmid int) ([]proxmox.BackupContent, error)
+	createBackupFn       func(ctx context.Context, node string, params proxmox.BackupParams) (string, error)
+	snapshotWriteCalls   int
+	backupWriteCalls     int
 }
 
 func (m *mockProxmoxController) BaseURL() string {
@@ -848,6 +857,92 @@ func (m *mockProxmoxController) PowerCallCount() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return len(m.powerCalls)
+}
+
+func (m *mockProxmoxController) Snapshots(ctx context.Context, node string, guestType proxmox.GuestType, vmid int) ([]proxmox.SnapshotInfo, error) {
+	m.mu.Lock()
+	fn := m.snapshotsFn
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, node, guestType, vmid)
+	}
+	return []proxmox.SnapshotInfo{}, nil
+}
+
+func (m *mockProxmoxController) CreateSnapshot(ctx context.Context, node string, guestType proxmox.GuestType, vmid int, params proxmox.CreateSnapshotParams) (string, error) {
+	m.mu.Lock()
+	m.snapshotWriteCalls++
+	fn := m.createSnapshotFn
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, node, guestType, vmid, params)
+	}
+	return fmt.Sprintf("UPID:%s:00001234:00005678:65789ABC:qmsnapshot:%d:user@pve!tok:", node, vmid), nil
+}
+
+func (m *mockProxmoxController) RollbackSnapshot(ctx context.Context, node string, guestType proxmox.GuestType, vmid int, snapname string) (string, error) {
+	m.mu.Lock()
+	m.snapshotWriteCalls++
+	fn := m.rollbackSnapshotFn
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, node, guestType, vmid, snapname)
+	}
+	return fmt.Sprintf("UPID:%s:00001234:00005678:65789ABC:qmrollback:%d:user@pve!tok:", node, vmid), nil
+}
+
+func (m *mockProxmoxController) DeleteSnapshot(ctx context.Context, node string, guestType proxmox.GuestType, vmid int, snapname string) (string, error) {
+	m.mu.Lock()
+	m.snapshotWriteCalls++
+	fn := m.deleteSnapshotFn
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, node, guestType, vmid, snapname)
+	}
+	return fmt.Sprintf("UPID:%s:00001234:00005678:65789ABC:qmdelsnapshot:%d:user@pve!tok:", node, vmid), nil
+}
+
+func (m *mockProxmoxController) NodeBackupStorages(ctx context.Context, node string) ([]proxmox.StorageInfo, error) {
+	m.mu.Lock()
+	fn := m.nodeBackupStoragesFn
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, node)
+	}
+	return []proxmox.StorageInfo{}, nil
+}
+
+func (m *mockProxmoxController) StorageBackups(ctx context.Context, node, storage string, vmid int) ([]proxmox.BackupContent, error) {
+	m.mu.Lock()
+	fn := m.storageBackupsFn
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, node, storage, vmid)
+	}
+	return []proxmox.BackupContent{}, nil
+}
+
+func (m *mockProxmoxController) CreateBackup(ctx context.Context, node string, params proxmox.BackupParams) (string, error) {
+	m.mu.Lock()
+	m.backupWriteCalls++
+	fn := m.createBackupFn
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, node, params)
+	}
+	return fmt.Sprintf("UPID:%s:00001234:00005678:65789ABC:vzdump:%d:user@pve!tok:", node, params.VMID), nil
+}
+
+func (m *mockProxmoxController) SnapshotWriteCallCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.snapshotWriteCalls
+}
+
+func (m *mockProxmoxController) BackupWriteCallCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.backupWriteCalls
 }
 
 func TestPowerActionEndpoint(t *testing.T) {
@@ -1999,6 +2094,574 @@ func TestGuestRRDEndpoint(t *testing.T) {
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("GET %s status = %d, want 400", badURL, rec.Code)
 			}
+		}
+	})
+}
+
+func TestSnapshotsEndpoints(t *testing.T) {
+	t.Run("GET /snapshots normalizes vmstate/current, sorts chronologically with current last", func(t *testing.T) {
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		ctrl := &mockProxmoxController{
+			snapshotsFn: func(_ context.Context, node string, guestType proxmox.GuestType, vmid int) ([]proxmox.SnapshotInfo, error) {
+				if node != "pve" || guestType != proxmox.GuestQEMU || vmid != 100 {
+					t.Fatalf("unexpected Snapshots args: %s %s %d", node, guestType, vmid)
+				}
+				return []proxmox.SnapshotInfo{
+					{Name: "current", Description: "You are here!", Parent: "snap_b", SnapTime: 0, VMState: 0},
+					{Name: "snap_b", Description: "Second", Parent: "snap_a", SnapTime: 2000, VMState: 1},
+					{Name: "snap_a_2", Description: "Tie B", Parent: "", SnapTime: 1000, VMState: 0},
+					{Name: "snap_a_1", Description: "Tie A", Parent: "", SnapTime: 1000, VMState: 1},
+				}, nil
+			},
+		}
+
+		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
+		req := httptest.NewRequest(http.MethodGet, "/api/nodes/pve/qemu/100/snapshots", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /snapshots status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+		assertSecurityHeaders(t, rec.Header())
+
+		var resp snapshotsListResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode /snapshots: %v", err)
+		}
+		if len(resp.Snapshots) != 4 {
+			t.Fatalf("len(snapshots) = %d, want 4", len(resp.Snapshots))
+		}
+		wantOrder := []string{"snap_a_1", "snap_a_2", "snap_b", "current"}
+		for i, wantName := range wantOrder {
+			if resp.Snapshots[i].Name != wantName {
+				t.Fatalf("snapshots[%d].name = %q, want %q (all=%+v)", i, resp.Snapshots[i].Name, wantName, resp.Snapshots)
+			}
+		}
+		if !resp.Snapshots[0].VMState || resp.Snapshots[0].Current {
+			t.Fatalf("unexpected snapshots[0] flags: %+v", resp.Snapshots[0])
+		}
+		if resp.Snapshots[1].VMState || resp.Snapshots[1].Current {
+			t.Fatalf("unexpected snapshots[1] flags: %+v", resp.Snapshots[1])
+		}
+		if !resp.Snapshots[3].Current || resp.Snapshots[3].VMState {
+			t.Fatalf("expected current snapshot last with current=true, vmstate=false: %+v", resp.Snapshots[3])
+		}
+	})
+
+	t.Run("GET /snapshots returns empty slice, handles invalid paths and nil controller", func(t *testing.T) {
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		ctrl := &mockProxmoxController{}
+		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
+
+		emptyReq := httptest.NewRequest(http.MethodGet, "/api/nodes/pve/lxc/200/snapshots", nil)
+		emptyRec := httptest.NewRecorder()
+		handler.ServeHTTP(emptyRec, emptyReq)
+		if emptyRec.Code != http.StatusOK || strings.TrimSpace(emptyRec.Body.String()) != `{"snapshots":[]}` {
+			t.Fatalf("empty snapshots = %d %s, want 200 {\"snapshots\":[]}", emptyRec.Code, emptyRec.Body.String())
+		}
+
+		for _, badPath := range []string{
+			"/api/nodes/-bad/qemu/100/snapshots",
+			"/api/nodes/pve/openvz/100/snapshots",
+			"/api/nodes/pve/qemu/0100/snapshots",
+			"/api/nodes/pve/qemu/99/snapshots",
+		} {
+			req := httptest.NewRequest(http.MethodGet, badPath, nil)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("GET %s status = %d, want 400", badPath, rec.Code)
+			}
+		}
+
+		nilHandler := NewRouter(testStaticFS(), "0.1.0-test", nil, nil, true, logger)
+		nilRec := httptest.NewRecorder()
+		nilHandler.ServeHTTP(nilRec, httptest.NewRequest(http.MethodGet, "/api/nodes/pve/qemu/100/snapshots", nil))
+		if nilRec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("nil controller status = %d, want 503", nilRec.Code)
+		}
+	})
+
+	t.Run("POST /snapshots returns 202 for QEMU (vmstate=true) and forces vmstate=false for LXC", func(t *testing.T) {
+		const testUPID = "UPID:pve:00001234:00005678:65789ABC:qmsnapshot:100:user@pve!tok:"
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+
+		var gotParams []proxmox.CreateSnapshotParams
+		var gotTypes []proxmox.GuestType
+		ctrl := &mockProxmoxController{
+			createSnapshotFn: func(_ context.Context, _ string, guestType proxmox.GuestType, _ int, params proxmox.CreateSnapshotParams) (string, error) {
+				gotTypes = append(gotTypes, guestType)
+				gotParams = append(gotParams, params)
+				return testUPID, nil
+			},
+		}
+
+		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, false, logger)
+
+		// QEMU with vmstate: true
+		qemuReq := httptest.NewRequest(http.MethodPost, "/api/nodes/pve/qemu/100/snapshots", strings.NewReader(`{"name":"pre_upgrade","description":"Before apt upgrade","vmstate":true}`))
+		qemuRec := httptest.NewRecorder()
+		handler.ServeHTTP(qemuRec, qemuReq)
+
+		if qemuRec.Code != http.StatusAccepted {
+			t.Fatalf("POST QEMU snapshot status = %d, want 202 (body=%s)", qemuRec.Code, qemuRec.Body.String())
+		}
+		var qemuResp snapshotTaskResponse
+		if err := json.Unmarshal(qemuRec.Body.Bytes(), &qemuResp); err != nil {
+			t.Fatalf("decode QEMU snapshot response: %v", err)
+		}
+		if qemuResp.UPID != testUPID || qemuResp.Node != "pve" || qemuResp.Type != "qemu" || qemuResp.VMID != 100 || qemuResp.Action != "snapshot_create" || qemuResp.Snapshot != "pre_upgrade" {
+			t.Fatalf("unexpected QEMU snapshot response: %+v", qemuResp)
+		}
+
+		// LXC with vmstate: true -> must force vmstate=false
+		lxcReq := httptest.NewRequest(http.MethodPost, "/api/nodes/pve/lxc/200/snapshots", strings.NewReader(`{"name":"lxc_snap","description":"ct backup","vmstate":true}`))
+		lxcRec := httptest.NewRecorder()
+		handler.ServeHTTP(lxcRec, lxcReq)
+
+		if lxcRec.Code != http.StatusAccepted {
+			t.Fatalf("POST LXC snapshot status = %d, want 202 (body=%s)", lxcRec.Code, lxcRec.Body.String())
+		}
+
+		if len(gotParams) != 2 {
+			t.Fatalf("CreateSnapshot calls = %d, want 2", len(gotParams))
+		}
+		if gotTypes[0] != proxmox.GuestQEMU || !gotParams[0].VMState {
+			t.Fatalf("expected QEMU call with VMState=true, got type=%s params=%+v", gotTypes[0], gotParams[0])
+		}
+		if gotTypes[1] != proxmox.GuestLXC || gotParams[1].VMState {
+			t.Fatalf("expected LXC call with VMState=false, got type=%s params=%+v", gotTypes[1], gotParams[1])
+		}
+
+		logs := logBuf.String()
+		if !strings.Contains(logs, "msg=audit") || !strings.Contains(logs, "action=snapshot_create") || !strings.Contains(logs, "result=accepted") {
+			t.Fatalf("expected audit log for snapshot_create, got: %s", logs)
+		}
+	})
+
+	t.Run("POST /snapshots validation errors return 400 and read-only returns 403", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+		ctrl := &mockProxmoxController{}
+
+		rwHandler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, false, logger)
+		longDesc := strings.Repeat("a", 513)
+
+		cases := []struct {
+			name string
+			path string
+			body string
+		}{
+			{name: "empty name", path: "/api/nodes/pve/qemu/100/snapshots", body: `{"name":""}`},
+			{name: "reserved current", path: "/api/nodes/pve/qemu/100/snapshots", body: `{"name":"current"}`},
+			{name: "reserved CURRENT case-insensitive", path: "/api/nodes/pve/qemu/100/snapshots", body: `{"name":"CURRENT"}`},
+			{name: "starts with digit", path: "/api/nodes/pve/qemu/100/snapshots", body: `{"name":"1snap"}`},
+			{name: "invalid char", path: "/api/nodes/pve/qemu/100/snapshots", body: `{"name":"bad.snap"}`},
+			{name: "too long name", path: "/api/nodes/pve/qemu/100/snapshots", body: fmt.Sprintf(`{"name":"%s"}`, strings.Repeat("a", 41))},
+			{name: "description >512 bytes", path: "/api/nodes/pve/qemu/100/snapshots", body: fmt.Sprintf(`{"name":"valid","description":"%s"}`, longDesc)},
+			{name: "description with NUL byte", path: "/api/nodes/pve/qemu/100/snapshots", body: `{"name":"valid","description":"bad\u0000desc"}`},
+			{name: "unknown JSON field", path: "/api/nodes/pve/qemu/100/snapshots", body: `{"name":"valid","extra":1}`},
+			{name: "invalid JSON syntax", path: "/api/nodes/pve/qemu/100/snapshots", body: `{bad`},
+			{name: "invalid path vmid", path: "/api/nodes/pve/qemu/99/snapshots", body: `{"name":"valid"}`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+				rec := httptest.NewRecorder()
+				rwHandler.ServeHTTP(rec, req)
+				if rec.Code != http.StatusBadRequest {
+					t.Fatalf("%s: status = %d, want 400 (body=%s)", tc.name, rec.Code, rec.Body.String())
+				}
+			})
+		}
+		if ctrl.SnapshotWriteCallCount() != 0 {
+			t.Fatalf("controller called %d times on invalid snapshot create, want 0", ctrl.SnapshotWriteCallCount())
+		}
+
+		// Read-only mode blocks with 403
+		roHandler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
+		roReq := httptest.NewRequest(http.MethodPost, "/api/nodes/pve/qemu/100/snapshots", strings.NewReader(`{"name":"valid_snap"}`))
+		roRec := httptest.NewRecorder()
+		roHandler.ServeHTTP(roRec, roReq)
+		if roRec.Code != http.StatusForbidden {
+			t.Fatalf("read-only POST /snapshots status = %d, want 403", roRec.Code)
+		}
+		if ctrl.SnapshotWriteCallCount() != 0 {
+			t.Fatalf("controller called %d times in read-only mode, want 0", ctrl.SnapshotWriteCallCount())
+		}
+		if !strings.Contains(logBuf.String(), "result=blocked_read_only") {
+			t.Fatalf("expected blocked_read_only audit log, got: %s", logBuf.String())
+		}
+	})
+
+	t.Run("POST /snapshots/{snapname}/rollback and DELETE /snapshots/{snapname}", func(t *testing.T) {
+		const rollbackUPID = "UPID:pve:00001234:00005678:65789ABC:qmrollback:100:user@pve!tok:"
+		const deleteUPID = "UPID:pve:00001234:00005678:65789ABC:qmdelsnapshot:100:user@pve!tok:"
+
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+		ctrl := &mockProxmoxController{
+			rollbackSnapshotFn: func(_ context.Context, node string, guestType proxmox.GuestType, vmid int, snapname string) (string, error) {
+				if node != "pve" || guestType != proxmox.GuestQEMU || vmid != 100 || snapname != "snap-1" {
+					t.Fatalf("unexpected RollbackSnapshot args: %s %s %d %s", node, guestType, vmid, snapname)
+				}
+				return rollbackUPID, nil
+			},
+			deleteSnapshotFn: func(_ context.Context, node string, guestType proxmox.GuestType, vmid int, snapname string) (string, error) {
+				if node != "pve" || guestType != proxmox.GuestLXC || vmid != 200 || snapname != "snap_2" {
+					t.Fatalf("unexpected DeleteSnapshot args: %s %s %d %s", node, guestType, vmid, snapname)
+				}
+				return deleteUPID, nil
+			},
+		}
+
+		rwHandler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, false, logger)
+
+		// Rollback 202
+		rbReq := httptest.NewRequest(http.MethodPost, "/api/nodes/pve/qemu/100/snapshots/snap-1/rollback", nil)
+		rbRec := httptest.NewRecorder()
+		rwHandler.ServeHTTP(rbRec, rbReq)
+		if rbRec.Code != http.StatusAccepted {
+			t.Fatalf("POST rollback status = %d, want 202 (body=%s)", rbRec.Code, rbRec.Body.String())
+		}
+		var rbResp snapshotTaskResponse
+		if err := json.Unmarshal(rbRec.Body.Bytes(), &rbResp); err != nil {
+			t.Fatalf("decode rollback response: %v", err)
+		}
+		if rbResp.UPID != rollbackUPID || rbResp.Action != "snapshot_rollback" || rbResp.Snapshot != "snap-1" || rbResp.VMID != 100 {
+			t.Fatalf("unexpected rollback response: %+v", rbResp)
+		}
+
+		// Delete 202
+		delReq := httptest.NewRequest(http.MethodDelete, "/api/nodes/pve/lxc/200/snapshots/snap_2", nil)
+		delRec := httptest.NewRecorder()
+		rwHandler.ServeHTTP(delRec, delReq)
+		if delRec.Code != http.StatusAccepted {
+			t.Fatalf("DELETE snapshot status = %d, want 202 (body=%s)", delRec.Code, delRec.Body.String())
+		}
+		var delResp snapshotTaskResponse
+		if err := json.Unmarshal(delRec.Body.Bytes(), &delResp); err != nil {
+			t.Fatalf("decode delete response: %v", err)
+		}
+		if delResp.UPID != deleteUPID || delResp.Action != "snapshot_delete" || delResp.Snapshot != "snap_2" || delResp.VMID != 200 || delResp.Type != "lxc" {
+			t.Fatalf("unexpected delete response: %+v", delResp)
+		}
+
+		// Reject invalid names & "current" (400)
+		badCalls := []struct {
+			method string
+			path   string
+		}{
+			{http.MethodPost, "/api/nodes/pve/qemu/100/snapshots/current/rollback"},
+			{http.MethodPost, "/api/nodes/pve/qemu/100/snapshots/CURRENT/rollback"},
+			{http.MethodPost, "/api/nodes/pve/qemu/100/snapshots/1invalid/rollback"},
+			{http.MethodPost, "/api/nodes/pve/qemu/100/snapshots/bad.name/rollback"},
+			{http.MethodPost, "/api/nodes/-bad/qemu/100/snapshots/valid/rollback"},
+			{http.MethodDelete, "/api/nodes/pve/qemu/100/snapshots/current"},
+			{http.MethodDelete, "/api/nodes/pve/qemu/100/snapshots/Current"},
+			{http.MethodDelete, "/api/nodes/pve/qemu/100/snapshots/1invalid"},
+			{http.MethodDelete, "/api/nodes/pve/qemu/100/snapshots/bad%20name"},
+			{http.MethodDelete, "/api/nodes/pve/qemu/99/snapshots/valid"},
+		}
+		beforeCalls := ctrl.SnapshotWriteCallCount()
+		for _, bc := range badCalls {
+			req := httptest.NewRequest(bc.method, bc.path, nil)
+			rec := httptest.NewRecorder()
+			rwHandler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("%s %s status = %d, want 400 (body=%s)", bc.method, bc.path, rec.Code, rec.Body.String())
+			}
+		}
+		if ctrl.SnapshotWriteCallCount() != beforeCalls {
+			t.Fatalf("controller called on invalid rollback/delete requests")
+		}
+
+		// Read-only blocks both rollback & delete with 403
+		roHandler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
+		for _, tc := range []struct {
+			method string
+			path   string
+		}{
+			{http.MethodPost, "/api/nodes/pve/qemu/100/snapshots/snap-1/rollback"},
+			{http.MethodDelete, "/api/nodes/pve/qemu/100/snapshots/snap-1"},
+		} {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			rec := httptest.NewRecorder()
+			roHandler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("read-only %s %s status = %d, want 403", tc.method, tc.path, rec.Code)
+			}
+		}
+		if ctrl.SnapshotWriteCallCount() != beforeCalls {
+			t.Fatalf("controller called in read-only mode")
+		}
+
+		// Nil controller returns 503
+		nilHandler := NewRouter(testStaticFS(), "0.1.0-test", nil, nil, false, logger)
+		for _, tc := range []struct {
+			method string
+			path   string
+		}{
+			{http.MethodPost, "/api/nodes/pve/qemu/100/snapshots/snap-1/rollback"},
+			{http.MethodDelete, "/api/nodes/pve/qemu/100/snapshots/snap-1"},
+		} {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			rec := httptest.NewRecorder()
+			nilHandler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("nil controller %s %s status = %d, want 503", tc.method, tc.path, rec.Code)
+			}
+		}
+	})
+}
+
+func TestBackupsEndpoints(t *testing.T) {
+	t.Run("GET /backups lists storages sorted, skips inactive, aggregates newest-first, and captures partial warnings", func(t *testing.T) {
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		var queriedStorages []string
+		ctrl := &mockProxmoxController{
+			nodeBackupStoragesFn: func(_ context.Context, node string) ([]proxmox.StorageInfo, error) {
+				if node != "pve" {
+					t.Fatalf("unexpected node: %s", node)
+				}
+				return []proxmox.StorageInfo{
+					{Storage: "pbs-offsite", Type: "pbs", Avail: 500, Used: 100, Total: 600, Active: 1, Enabled: 1},
+					{Storage: "archive-offline", Type: "nfs", Avail: 0, Used: 0, Total: 0, Active: 0, Enabled: 1},
+					{Storage: "disabled-store", Type: "dir", Avail: 100, Used: 0, Total: 100, Active: 1, Enabled: 0},
+					{Storage: "local", Type: "dir", Avail: 200, Used: 50, Total: 250, Active: 1, Enabled: 1},
+				}, nil
+			},
+			storageBackupsFn: func(_ context.Context, node, storage string, vmid int) ([]proxmox.BackupContent, error) {
+				queriedStorages = append(queriedStorages, storage)
+				if node != "pve" || vmid != 100 {
+					t.Fatalf("unexpected StorageBackups args: %s %d", node, vmid)
+				}
+				switch storage {
+				case "local":
+					return []proxmox.BackupContent{
+						{VolID: "local:backup/vzdump-qemu-100-old.vma.zst", Format: "vma.zst", Size: 1000, CTime: 1700000100, VMID: 100, Notes: "older", Protected: 0},
+						{VolID: "local:backup/vzdump-qemu-100-new.vma.zst", Format: "vma.zst", Size: 1200, CTime: 1700000300, VMID: 100, Notes: "newest", Protected: 1},
+					}, nil
+				case "pbs-offsite":
+					return nil, fmt.Errorf("%w: PVEAPIToken=secret-token-leak", proxmox.ErrUnreachable)
+				default:
+					t.Fatalf("unexpected StorageBackups query for inactive/disabled storage %q", storage)
+					return nil, nil
+				}
+			},
+		}
+
+		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
+		req := httptest.NewRequest(http.MethodGet, "/api/nodes/pve/qemu/100/backups", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /backups status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+		assertSecurityHeaders(t, rec.Header())
+
+		if strings.Contains(rec.Body.String(), "secret-token-leak") {
+			t.Fatalf("GET /backups leaked secret in warning: %s", rec.Body.String())
+		}
+
+		var resp guestBackupsResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode /backups: %v", err)
+		}
+
+		if len(resp.Storages) != 4 {
+			t.Fatalf("len(storages) = %d, want 4", len(resp.Storages))
+		}
+		wantStorages := []string{"archive-offline", "disabled-store", "local", "pbs-offsite"}
+		for i, wantName := range wantStorages {
+			if resp.Storages[i].Storage != wantName {
+				t.Fatalf("storages[%d].storage = %q, want %q", i, resp.Storages[i].Storage, wantName)
+			}
+		}
+		if resp.Storages[0].Active || !resp.Storages[0].Enabled {
+			t.Fatalf("unexpected archive-offline flags: %+v", resp.Storages[0])
+		}
+		if !resp.Storages[1].Active || resp.Storages[1].Enabled {
+			t.Fatalf("unexpected disabled-store flags: %+v", resp.Storages[1])
+		}
+
+		// Inactive/disabled storages must not be queried
+		if len(queriedStorages) != 2 || queriedStorages[0] != "local" || queriedStorages[1] != "pbs-offsite" {
+			t.Fatalf("queriedStorages = %v, want [local pbs-offsite]", queriedStorages)
+		}
+
+		// Backups sorted newest-first
+		if len(resp.Backups) != 2 {
+			t.Fatalf("len(backups) = %d, want 2", len(resp.Backups))
+		}
+		if resp.Backups[0].CTime != 1700000300 || !resp.Backups[0].Protected || resp.Backups[0].Storage != "local" {
+			t.Fatalf("unexpected first backup: %+v", resp.Backups[0])
+		}
+		if resp.Backups[1].CTime != 1700000100 || resp.Backups[1].Protected || resp.Backups[1].Storage != "local" {
+			t.Fatalf("unexpected second backup: %+v", resp.Backups[1])
+		}
+
+		// Partial storage error captured in warnings with safe message
+		if len(resp.Warnings) != 1 || !strings.Contains(resp.Warnings[0], "pbs-offsite") || !strings.Contains(resp.Warnings[0], "Unable to reach Proxmox host") {
+			t.Fatalf("unexpected warnings: %+v", resp.Warnings)
+		}
+	})
+
+	t.Run("GET /backups maps NodeBackupStorages failure, handles invalid path and nil controller", func(t *testing.T) {
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+		errCtrl := &mockProxmoxController{
+			nodeBackupStoragesFn: func(context.Context, string) ([]proxmox.StorageInfo, error) {
+				return nil, fmt.Errorf("%w: PVEAPIToken=leak", proxmox.ErrForbidden)
+			},
+		}
+		errRec := httptest.NewRecorder()
+		NewRouter(testStaticFS(), "0.1.0-test", nil, errCtrl, true, logger).ServeHTTP(
+			errRec,
+			httptest.NewRequest(http.MethodGet, "/api/nodes/pve/qemu/100/backups", nil),
+		)
+		if errRec.Code != http.StatusForbidden {
+			t.Fatalf("NodeBackupStorages ErrForbidden status = %d, want 403", errRec.Code)
+		}
+		if strings.Contains(errRec.Body.String(), "leak") {
+			t.Fatalf("error leaked secret: %s", errRec.Body.String())
+		}
+
+		badRec := httptest.NewRecorder()
+		NewRouter(testStaticFS(), "0.1.0-test", nil, errCtrl, true, logger).ServeHTTP(
+			badRec,
+			httptest.NewRequest(http.MethodGet, "/api/nodes/pve/qemu/99/backups", nil),
+		)
+		if badRec.Code != http.StatusBadRequest {
+			t.Fatalf("invalid vmid status = %d, want 400", badRec.Code)
+		}
+
+		nilRec := httptest.NewRecorder()
+		NewRouter(testStaticFS(), "0.1.0-test", nil, nil, true, logger).ServeHTTP(
+			nilRec,
+			httptest.NewRequest(http.MethodGet, "/api/nodes/pve/qemu/100/backups", nil),
+		)
+		if nilRec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("nil controller status = %d, want 503", nilRec.Code)
+		}
+	})
+
+	t.Run("POST /backups returns 202 and defaults compress to zstd", func(t *testing.T) {
+		const testUPID = "UPID:pve:00001234:00005678:65789ABC:vzdump:100:user@pve!tok:"
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+
+		var gotParams []proxmox.BackupParams
+		ctrl := &mockProxmoxController{
+			createBackupFn: func(_ context.Context, node string, params proxmox.BackupParams) (string, error) {
+				if node != "pve" {
+					t.Fatalf("unexpected node: %s", node)
+				}
+				gotParams = append(gotParams, params)
+				return testUPID, nil
+			},
+		}
+
+		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, false, logger)
+
+		// Default compress -> zstd
+		reqDefault := httptest.NewRequest(http.MethodPost, "/api/nodes/pve/qemu/100/backups", strings.NewReader(`{"storage":"local","mode":"snapshot"}`))
+		recDefault := httptest.NewRecorder()
+		handler.ServeHTTP(recDefault, reqDefault)
+
+		if recDefault.Code != http.StatusAccepted {
+			t.Fatalf("POST /backups status = %d, want 202 (body=%s)", recDefault.Code, recDefault.Body.String())
+		}
+		var respDefault backupTaskResponse
+		if err := json.Unmarshal(recDefault.Body.Bytes(), &respDefault); err != nil {
+			t.Fatalf("decode /backups response: %v", err)
+		}
+		if respDefault.UPID != testUPID || respDefault.Node != "pve" || respDefault.Type != "qemu" || respDefault.VMID != 100 || respDefault.Storage != "local" || respDefault.Mode != "snapshot" || respDefault.Compress != "zstd" {
+			t.Fatalf("unexpected default backup response: %+v", respDefault)
+		}
+
+		// Explicit compress -> gzip
+		reqGzip := httptest.NewRequest(http.MethodPost, "/api/nodes/pve/lxc/200/backups", strings.NewReader(`{"storage":"pbs-store","mode":"stop","compress":"gzip"}`))
+		recGzip := httptest.NewRecorder()
+		handler.ServeHTTP(recGzip, reqGzip)
+
+		if recGzip.Code != http.StatusAccepted {
+			t.Fatalf("POST /backups gzip status = %d, want 202 (body=%s)", recGzip.Code, recGzip.Body.String())
+		}
+		var respGzip backupTaskResponse
+		if err := json.Unmarshal(recGzip.Body.Bytes(), &respGzip); err != nil {
+			t.Fatalf("decode gzip /backups response: %v", err)
+		}
+		if respGzip.Compress != "gzip" || respGzip.Mode != "stop" || respGzip.Type != "lxc" || respGzip.VMID != 200 {
+			t.Fatalf("unexpected gzip backup response: %+v", respGzip)
+		}
+
+		if len(gotParams) != 2 || gotParams[0].Compress != proxmox.BackupCompressZstd || gotParams[1].Compress != proxmox.BackupCompressGzip {
+			t.Fatalf("unexpected CreateBackup params: %+v", gotParams)
+		}
+		if !strings.Contains(logBuf.String(), "action=backup_create") || !strings.Contains(logBuf.String(), "result=accepted") {
+			t.Fatalf("expected audit log for backup_create, got: %s", logBuf.String())
+		}
+	})
+
+	t.Run("POST /backups rejects invalid inputs with 400 and blocks read-only with 403", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+		ctrl := &mockProxmoxController{}
+		rwHandler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, false, logger)
+
+		cases := []struct {
+			name string
+			path string
+			body string
+		}{
+			{name: "empty storage", path: "/api/nodes/pve/qemu/100/backups", body: `{"storage":"","mode":"snapshot"}`},
+			{name: "invalid storage chars", path: "/api/nodes/pve/qemu/100/backups", body: `{"storage":"bad/store","mode":"snapshot"}`},
+			{name: "storage with dotdot", path: "/api/nodes/pve/qemu/100/backups", body: `{"storage":"a..b","mode":"snapshot"}`},
+			{name: "invalid mode", path: "/api/nodes/pve/qemu/100/backups", body: `{"storage":"local","mode":"live"}`},
+			{name: "invalid compress", path: "/api/nodes/pve/qemu/100/backups", body: `{"storage":"local","mode":"snapshot","compress":"lz4"}`},
+			{name: "unknown field", path: "/api/nodes/pve/qemu/100/backups", body: `{"storage":"local","mode":"snapshot","extra":true}`},
+			{name: "invalid path vmid", path: "/api/nodes/pve/qemu/99/backups", body: `{"storage":"local","mode":"snapshot"}`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+				rec := httptest.NewRecorder()
+				rwHandler.ServeHTTP(rec, req)
+				if rec.Code != http.StatusBadRequest {
+					t.Fatalf("%s: status = %d, want 400 (body=%s)", tc.name, rec.Code, rec.Body.String())
+				}
+			})
+		}
+		if ctrl.BackupWriteCallCount() != 0 {
+			t.Fatalf("controller called %d times on invalid backup requests, want 0", ctrl.BackupWriteCallCount())
+		}
+
+		// Read-only blocks with 403
+		roHandler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
+		roReq := httptest.NewRequest(http.MethodPost, "/api/nodes/pve/qemu/100/backups", strings.NewReader(`{"storage":"local","mode":"snapshot"}`))
+		roRec := httptest.NewRecorder()
+		roHandler.ServeHTTP(roRec, roReq)
+		if roRec.Code != http.StatusForbidden {
+			t.Fatalf("read-only POST /backups status = %d, want 403", roRec.Code)
+		}
+		if ctrl.BackupWriteCallCount() != 0 {
+			t.Fatalf("controller called in read-only mode")
+		}
+		if !strings.Contains(logBuf.String(), "result=blocked_read_only") {
+			t.Fatalf("expected blocked_read_only audit log, got: %s", logBuf.String())
+		}
+
+		// Nil controller returns 503
+		nilHandler := NewRouter(testStaticFS(), "0.1.0-test", nil, nil, false, logger)
+		nilReq := httptest.NewRequest(http.MethodPost, "/api/nodes/pve/qemu/100/backups", strings.NewReader(`{"storage":"local","mode":"snapshot"}`))
+		nilRec := httptest.NewRecorder()
+		nilHandler.ServeHTTP(nilRec, nilReq)
+		if nilRec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("nil controller status = %d, want 503", nilRec.Code)
 		}
 	})
 }

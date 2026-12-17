@@ -644,3 +644,182 @@ func (c *Client) WaitTask(ctx context.Context, node, upid string, pollInterval t
 		}
 	}
 }
+
+func validateGuestTarget(node string, guestType GuestType, vmid int) error {
+	if err := ValidateNode(node); err != nil {
+		return err
+	}
+	if err := ValidateGuestType(guestType); err != nil {
+		return err
+	}
+	return ValidateVMID(vmid)
+}
+
+// Snapshots queries GET /api2/json/nodes/{node}/{type}/{vmid}/snapshot for a guest's snapshots.
+func (c *Client) Snapshots(ctx context.Context, node string, guestType GuestType, vmid int) ([]SnapshotInfo, error) {
+	if err := validateGuestTarget(node, guestType, vmid); err != nil {
+		return nil, err
+	}
+
+	path := buildPath("nodes", node, string(guestType), strconv.Itoa(vmid), "snapshot")
+	var env apiEnvelope[[]SnapshotInfo]
+	if err := c.doRead(ctx, path, nil, &env); err != nil {
+		return nil, err
+	}
+	if env.Data == nil {
+		return []SnapshotInfo{}, nil
+	}
+	return env.Data, nil
+}
+
+// CreateSnapshot triggers snapshot creation via POST /api2/json/nodes/{node}/{type}/{vmid}/snapshot
+// and returns the upstream task UPID.
+func (c *Client) CreateSnapshot(ctx context.Context, node string, guestType GuestType, vmid int, params CreateSnapshotParams) (string, error) {
+	if err := validateGuestTarget(node, guestType, vmid); err != nil {
+		return "", err
+	}
+	if err := ValidateSnapshotName(params.Name); err != nil {
+		return "", err
+	}
+	if err := ValidateSnapshotDescription(params.Description); err != nil {
+		return "", err
+	}
+
+	form := url.Values{}
+	form.Set("snapname", params.Name)
+	if desc := strings.TrimSpace(params.Description); desc != "" {
+		form.Set("description", desc)
+	}
+	if guestType == GuestQEMU && params.VMState {
+		form.Set("vmstate", "1")
+	}
+
+	path := buildPath("nodes", node, string(guestType), strconv.Itoa(vmid), "snapshot")
+	var env apiEnvelope[string]
+	if err := c.doWrite(ctx, http.MethodPost, path, form, &env); err != nil {
+		return "", err
+	}
+	return env.Data, nil
+}
+
+// RollbackSnapshot rolls back a guest to snapname via POST /api2/json/nodes/{node}/{type}/{vmid}/snapshot/{snapname}/rollback
+// and returns the upstream task UPID.
+func (c *Client) RollbackSnapshot(ctx context.Context, node string, guestType GuestType, vmid int, snapname string) (string, error) {
+	if err := validateGuestTarget(node, guestType, vmid); err != nil {
+		return "", err
+	}
+	if err := ValidateSnapshotName(snapname); err != nil {
+		return "", err
+	}
+
+	path := buildPath("nodes", node, string(guestType), strconv.Itoa(vmid), "snapshot", snapname, "rollback")
+	var env apiEnvelope[string]
+	if err := c.doWrite(ctx, http.MethodPost, path, nil, &env); err != nil {
+		return "", err
+	}
+	return env.Data, nil
+}
+
+// DeleteSnapshot deletes snapname via DELETE /api2/json/nodes/{node}/{type}/{vmid}/snapshot/{snapname}
+// and returns the upstream task UPID.
+func (c *Client) DeleteSnapshot(ctx context.Context, node string, guestType GuestType, vmid int, snapname string) (string, error) {
+	if err := validateGuestTarget(node, guestType, vmid); err != nil {
+		return "", err
+	}
+	if err := ValidateSnapshotName(snapname); err != nil {
+		return "", err
+	}
+
+	path := buildPath("nodes", node, string(guestType), strconv.Itoa(vmid), "snapshot", snapname)
+	var env apiEnvelope[string]
+	if err := c.doWrite(ctx, http.MethodDelete, path, nil, &env); err != nil {
+		return "", err
+	}
+	return env.Data, nil
+}
+
+// NodeBackupStorages queries GET /api2/json/nodes/{node}/storage?content=backup for backup-capable storages.
+func (c *Client) NodeBackupStorages(ctx context.Context, node string) ([]StorageInfo, error) {
+	if err := ValidateNode(node); err != nil {
+		return nil, err
+	}
+
+	query := url.Values{}
+	query.Set("content", "backup")
+
+	path := buildPath("nodes", node, "storage")
+	var env apiEnvelope[[]StorageInfo]
+	if err := c.doRead(ctx, path, query, &env); err != nil {
+		return nil, err
+	}
+	if env.Data == nil {
+		return []StorageInfo{}, nil
+	}
+	return env.Data, nil
+}
+
+// StorageBackups queries GET /api2/json/nodes/{node}/storage/{storage}/content?content=backup&vmid={vmid}
+// for backup archives belonging to vmid.
+func (c *Client) StorageBackups(ctx context.Context, node, storage string, vmid int) ([]BackupContent, error) {
+	if err := ValidateNode(node); err != nil {
+		return nil, err
+	}
+	if err := ValidateStorageName(storage); err != nil {
+		return nil, err
+	}
+	if err := ValidateVMID(vmid); err != nil {
+		return nil, err
+	}
+
+	query := url.Values{}
+	query.Set("content", "backup")
+	query.Set("vmid", strconv.Itoa(vmid))
+
+	path := buildPath("nodes", node, "storage", storage, "content")
+	var env apiEnvelope[[]BackupContent]
+	if err := c.doRead(ctx, path, query, &env); err != nil {
+		return nil, err
+	}
+	if env.Data == nil {
+		return []BackupContent{}, nil
+	}
+	return env.Data, nil
+}
+
+// CreateBackup triggers a vzdump backup via POST /api2/json/nodes/{node}/vzdump
+// and returns the upstream task UPID.
+func (c *Client) CreateBackup(ctx context.Context, node string, params BackupParams) (string, error) {
+	if err := ValidateNode(node); err != nil {
+		return "", err
+	}
+	if err := ValidateVMID(params.VMID); err != nil {
+		return "", err
+	}
+	if err := ValidateStorageName(params.Storage); err != nil {
+		return "", err
+	}
+	if err := ValidateBackupMode(params.Mode); err != nil {
+		return "", err
+	}
+	if err := ValidateBackupCompress(params.Compress); err != nil {
+		return "", err
+	}
+
+	compress := params.Compress
+	if compress == "" {
+		compress = BackupCompressZstd
+	}
+
+	form := url.Values{}
+	form.Set("vmid", strconv.Itoa(params.VMID))
+	form.Set("storage", params.Storage)
+	form.Set("mode", string(params.Mode))
+	form.Set("compress", string(compress))
+
+	path := buildPath("nodes", node, "vzdump")
+	var env apiEnvelope[string]
+	if err := c.doWrite(ctx, http.MethodPost, path, form, &env); err != nil {
+		return "", err
+	}
+	return env.Data, nil
+}

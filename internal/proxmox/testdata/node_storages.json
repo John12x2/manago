@@ -1,0 +1,24 @@
+{
+  "data": [
+    {
+      "storage": "local",
+      "type": "dir",
+      "content": "backup,iso,vztmpl",
+      "avail": 53687091200,
+      "used": 10737418240,
+      "total": 64424509440,
+      "active": 1,
+      "enabled": 1
+    },
+    {
+      "storage": "nas-backups",
+      "type": "nfs",
+      "content": "backup",
+      "avail": 0,
+      "used": 0,
+      "total": 0,
+      "active": 0,
+      "enabled": 1
+    }
+  ]
+}

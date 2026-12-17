@@ -1,4 +1,5 @@
 import type {
+  BackupMode,
   FilterState,
   GuestSummary,
   GuestTypeFilter,
@@ -293,6 +294,10 @@ const TASK_TYPE_LABELS: Record<string, string> = {
   vzdump: 'Backup',
   qmsnapshot: 'Create snapshot',
   qmrollback: 'Rollback snapshot',
+  qmdelsnapshot: 'Delete snapshot',
+  vzsnapshot: 'Create snapshot',
+  vzrollback: 'Rollback snapshot',
+  vzdelsnapshot: 'Delete snapshot',
 };
 
 /** Returns true for any power action that shuts down, reboots, or force-stops a guest. */
@@ -411,4 +416,44 @@ export function formatChartTime(unixSec: number, timeframe: RRDTimeframe): strin
   const hours = String(date.getHours()).padStart(2, '0');
   const minutes = String(date.getMinutes()).padStart(2, '0');
   return `${hours}:${minutes}`;
+}
+
+const SNAPSHOT_NAME_RE = /^[A-Za-z][A-Za-z0-9_-]{0,39}$/;
+
+/** Validates a Proxmox snapshot name against the server-side naming rule. */
+export function isValidSnapshotName(name: string): boolean {
+  if (!SNAPSHOT_NAME_RE.test(name)) {
+    return false;
+  }
+  return name.toLowerCase() !== 'current';
+}
+
+/** Extracts the clean archive filename from a Proxmox backup volume ID. */
+export function formatBackupVolidName(volid: string): string {
+  const trimmed = volid.trim();
+  if (!trimmed) {
+    return '—';
+  }
+  const slashIdx = trimmed.lastIndexOf('/');
+  if (slashIdx >= 0) {
+    const afterSlash = trimmed.slice(slashIdx + 1).trim();
+    return afterSlash || '—';
+  }
+  const colonIdx = trimmed.lastIndexOf(':');
+  if (colonIdx >= 0) {
+    const afterColon = trimmed.slice(colonIdx + 1).trim();
+    return afterColon || '—';
+  }
+  return trimmed;
+}
+
+const BACKUP_MODE_LABELS: Record<BackupMode, string> = {
+  snapshot: 'Snapshot',
+  suspend: 'Suspend',
+  stop: 'Stop',
+};
+
+/** Formats a Proxmox backup mode identifier into a human-readable label. */
+export function formatBackupModeLabel(mode: BackupMode): string {
+  return Object.hasOwn(BACKUP_MODE_LABELS, mode) ? BACKUP_MODE_LABELS[mode] : mode;
 }

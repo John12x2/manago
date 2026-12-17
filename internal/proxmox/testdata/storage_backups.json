@@ -1,0 +1,23 @@
+{
+  "data": [
+    {
+      "volid": "local:backup/vzdump-qemu-100-2026_12_10-02_00_00.vma.zst",
+      "content": "backup",
+      "format": "vma.zst",
+      "size": 2147483648,
+      "ctime": 1765332000,
+      "vmid": 100,
+      "notes": "Nightly automated backup",
+      "protected": 1
+    },
+    {
+      "volid": "local:backup/vzdump-qemu-100-2026_12_01-02_00_00.vma.zst",
+      "content": "backup",
+      "format": "vma.zst",
+      "size": 1932735283,
+      "ctime": 1764554400,
+      "vmid": 100,
+      "protected": 0
+    }
+  ]
+}

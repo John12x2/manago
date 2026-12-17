@@ -29,8 +29,20 @@
     RRDTimeframe,
     TaskItem,
     TaskLogEntry,
+    ToastItem,
   } from '../lib/types.ts';
+  import BackupsTab from './BackupsTab.svelte';
   import ResourceChart, { type ChartSeries } from './ResourceChart.svelte';
+  import SnapshotsTab from './SnapshotsTab.svelte';
+
+  interface ConfirmRequest {
+    title: string;
+    description: string;
+    targets?: string[];
+    confirmLabel: string;
+    tone?: 'primary' | 'warn' | 'danger';
+    onConfirm: () => void;
+  }
 
   interface Props {
     node: string;
@@ -43,6 +55,8 @@
     onBack: () => void;
     onTabChange: (tab: GuestDetailTab) => void;
     onPowerAction: (guest: GuestSummary, action: PowerAction) => void;
+    onRequestConfirm: (req: ConfirmRequest) => void;
+    onNotify: (toast: Omit<ToastItem, 'id'>) => void;
     onViewTask?: (node: string, upid: string) => void;
   }
 
@@ -83,6 +97,8 @@
     onBack,
     onTabChange,
     onPowerAction,
+    onRequestConfirm,
+    onNotify,
     onViewTask,
   }: Props = $props();
 
@@ -755,6 +771,24 @@
         type="button"
         role="tab"
         class="detail-tab"
+        aria-selected={tab === 'snapshots'}
+        onclick={() => onTabChange('snapshots')}
+      >
+        Snapshots
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="detail-tab"
+        aria-selected={tab === 'backups'}
+        onclick={() => onTabChange('backups')}
+      >
+        Backups
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="detail-tab"
         aria-selected={tab === 'tasks'}
         onclick={() => onTabChange('tasks')}
       >
@@ -1236,6 +1270,31 @@
         {/if}
       {/if}
     </section>
+  {:else if tab === 'snapshots'}
+    <SnapshotsTab
+      {node}
+      {type}
+      {vmid}
+      guestName={displayName}
+      guestStatus={effectiveStatus}
+      isTemplate={effectiveTemplate}
+      {readOnly}
+      {onRequestConfirm}
+      {onNotify}
+      onViewTask={(taskNode, upid) => onViewTask?.(taskNode, upid)}
+    />
+  {:else if tab === 'backups'}
+    <BackupsTab
+      {node}
+      {type}
+      {vmid}
+      guestName={displayName}
+      isTemplate={effectiveTemplate}
+      {readOnly}
+      {onRequestConfirm}
+      {onNotify}
+      onViewTask={(taskNode, upid) => onViewTask?.(taskNode, upid)}
+    />
   {:else}
     <section class="detail-section" aria-label="Guest tasks">
       <div class="detail-tasks-toolbar">
