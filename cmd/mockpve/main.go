@@ -19,6 +19,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"math"
 	"math/big"
 	"net"
 	"net/http"
@@ -126,28 +127,98 @@ type taskLogEntry struct {
 	Text       string `json:"t"`
 }
 
+type rrdPoint struct {
+	Time      int64    `json:"time"`
+	CPU       *float64 `json:"cpu"`
+	MaxCPU    *float64 `json:"maxcpu"`
+	Mem       *float64 `json:"mem"`
+	MaxMem    *float64 `json:"maxmem"`
+	Disk      *float64 `json:"disk"`
+	MaxDisk   *float64 `json:"maxdisk"`
+	NetIn     *float64 `json:"netin"`
+	NetOut    *float64 `json:"netout"`
+	DiskRead  *float64 `json:"diskread"`
+	DiskWrite *float64 `json:"diskwrite"`
+}
+
+type qemuAgentIPAddress struct {
+	IPAddress     string `json:"ip-address"`
+	IPAddressType string `json:"ip-address-type"`
+	Prefix        int    `json:"prefix"`
+}
+
+type qemuAgentInterface struct {
+	Name            string               `json:"name"`
+	HardwareAddress string               `json:"hardware-address"`
+	IPAddresses     []qemuAgentIPAddress `json:"ip-addresses"`
+}
+
+type qemuAgentNetworkResult struct {
+	Result []qemuAgentInterface `json:"result"`
+}
+
+type lxcIPAddress struct {
+	IPAddress     string `json:"ip-address"`
+	IPAddressType string `json:"ip-address-type"`
+	Prefix        int    `json:"prefix"`
+}
+
+type lxcInterface struct {
+	Name        string         `json:"name"`
+	HWAddr      string         `json:"hwaddr"`
+	Inet        string         `json:"inet,omitempty"`
+	Inet6       string         `json:"inet6,omitempty"`
+	IPAddresses []lxcIPAddress `json:"ip-addresses"`
+}
+
+type guestConfig struct {
+	description  string
+	ostype       string
+	arch         string
+	bios         string
+	machine      string
+	cpuModel     string
+	cores        int
+	sockets      int
+	memoryMiB    int
+	swapMiB      int
+	scsihw       string
+	scsi0        string
+	efidisk0     string
+	rootfs       string
+	mp0          string
+	net0         string
+	boot         string
+	onboot       int
+	unprivileged int
+	features     string
+}
+
 type guestState struct {
-	guestType string
-	vmid      int
-	name      string
-	status    string
-	tags      string
-	template  int
-	agent     int
-	cpu       float64
-	maxCPU    int
-	mem       int64
-	maxMem    int64
-	disk      int64
-	maxDisk   int64
-	uptime    int64
-	pid       int
-	netIn     int64
-	netOut    int64
-	diskRead  int64
-	diskWrite int64
-	baseCPU   float64
-	baseMem   int64
+	guestType   string
+	vmid        int
+	name        string
+	status      string
+	tags        string
+	template    int
+	agent       int
+	cpu         float64
+	maxCPU      int
+	mem         int64
+	maxMem      int64
+	disk        int64
+	maxDisk     int64
+	uptime      int64
+	pid         int
+	netIn       int64
+	netOut      int64
+	diskRead    int64
+	diskWrite   int64
+	baseCPU     float64
+	baseMem     int64
+	config      guestConfig
+	agentIfaces []qemuAgentInterface
+	lxcIfaces   []lxcInterface
 }
 
 type taskState struct {
@@ -207,6 +278,41 @@ func newMockServer(tokenID, secret string, delay time.Duration, logger *slog.Log
 			diskWrite: 104857600,
 			baseCPU:   0.0842,
 			baseMem:   3221225472,
+			config: guestConfig{
+				description: "Primary Ubuntu 24.04 application server",
+				ostype:      "l26",
+				bios:        "ovmf",
+				machine:     "q35",
+				cpuModel:    "x86-64-v2-AES",
+				cores:       4,
+				sockets:     1,
+				memoryMiB:   4096,
+				scsihw:      "virtio-scsi-single",
+				scsi0:       "local-lvm:vm-100-disk-0,iothread=1,size=32G",
+				efidisk0:    "local-lvm:vm-100-disk-1,efitype=4m,pre-enrolled-keys=1,size=4M",
+				net0:        "virtio=BC:24:11:10:00:01,bridge=vmbr0,firewall=1",
+				boot:        "order=scsi0;net0",
+				onboot:      1,
+			},
+			agentIfaces: []qemuAgentInterface{
+				{
+					Name:            "lo",
+					HardwareAddress: "00:00:00:00:00:00",
+					IPAddresses: []qemuAgentIPAddress{
+						{IPAddress: "127.0.0.1", IPAddressType: "ipv4", Prefix: 8},
+						{IPAddress: "::1", IPAddressType: "ipv6", Prefix: 128},
+					},
+				},
+				{
+					Name:            "eth0",
+					HardwareAddress: "bc:24:11:10:00:01",
+					IPAddresses: []qemuAgentIPAddress{
+						{IPAddress: "10.10.10.100", IPAddressType: "ipv4", Prefix: 24},
+						{IPAddress: "2001:db8:10::100", IPAddressType: "ipv6", Prefix: 64},
+						{IPAddress: "fe80::be24:11ff:fe10:1", IPAddressType: "ipv6", Prefix: 64},
+					},
+				},
+			},
 		},
 		{
 			guestType: "qemu",
@@ -214,12 +320,28 @@ func newMockServer(tokenID, secret string, delay time.Duration, logger *slog.Log
 			name:      "debian-dev",
 			status:    "stopped",
 			tags:      "dev",
+			agent:     0,
 			maxCPU:    2,
 			maxMem:    2147483648,
 			disk:      4294967296,
 			maxDisk:   21474836480,
 			baseCPU:   0.041,
 			baseMem:   1073741824,
+			config: guestConfig{
+				description: "Debian 12 development sandbox (QEMU Guest Agent disabled)",
+				ostype:      "l26",
+				bios:        "seabios",
+				machine:     "pc",
+				cpuModel:    "x86-64-v2-AES",
+				cores:       2,
+				sockets:     1,
+				memoryMiB:   2048,
+				scsihw:      "virtio-scsi-pci",
+				scsi0:       "local-lvm:vm-101-disk-0,size=20G",
+				net0:        "virtio=BC:24:11:10:01:01,bridge=vmbr0,firewall=1",
+				boot:        "order=scsi0",
+				onboot:      0,
+			},
 		},
 		{
 			guestType: "qemu",
@@ -228,10 +350,27 @@ func newMockServer(tokenID, secret string, delay time.Duration, logger *slog.Log
 			status:    "stopped",
 			tags:      "template",
 			template:  1,
+			agent:     0,
 			maxCPU:    2,
 			maxMem:    2147483648,
 			disk:      6442450944,
 			maxDisk:   21474836480,
+			config: guestConfig{
+				description: "Ubuntu 24.04 cloud-init base template",
+				ostype:      "l26",
+				bios:        "ovmf",
+				machine:     "q35",
+				cpuModel:    "x86-64-v2-AES",
+				cores:       2,
+				sockets:     1,
+				memoryMiB:   2048,
+				scsihw:      "virtio-scsi-single",
+				scsi0:       "local-lvm:base-102-disk-0,size=20G",
+				efidisk0:    "local-lvm:base-102-disk-1,efitype=4m,size=4M",
+				net0:        "virtio=BC:24:11:10:02:01,bridge=vmbr0",
+				boot:        "order=scsi0",
+				onboot:      0,
+			},
 		},
 		{
 			guestType: "lxc",
@@ -253,6 +392,21 @@ func newMockServer(tokenID, secret string, delay time.Duration, logger *slog.Log
 			diskWrite: 5242880,
 			baseCPU:   0.015,
 			baseMem:   268435456,
+			config: guestConfig{
+				description:  "Network-wide DNS sinkhole",
+				ostype:       "debian",
+				arch:         "amd64",
+				cores:        2,
+				memoryMiB:    512,
+				swapMiB:      512,
+				unprivileged: 1,
+				features:     "nesting=1",
+				rootfs:       "local-lvm:vm-200-disk-0,size=8G",
+				mp0:          "local-lvm:vm-200-disk-1,mp=/etc/pihole,size=2G",
+				net0:         "name=eth0,bridge=vmbr0,firewall=1,hwaddr=BC:24:11:20:00:01,ip=10.10.10.53/24,gw=10.10.10.1,ip6=2001:db8:10::53/64,type=veth",
+				onboot:       1,
+			},
+			lxcIfaces: newLXCInterfaces("bc:24:11:20:00:01", "10.10.10.53", 24, "2001:db8:10::53", 64),
 		},
 		{
 			guestType: "lxc",
@@ -274,6 +428,21 @@ func newMockServer(tokenID, secret string, delay time.Duration, logger *slog.Log
 			diskWrite: 4194304,
 			baseCPU:   0.032,
 			baseMem:   402653184,
+			config: guestConfig{
+				description:  "Reverse proxy and automatic TLS termination",
+				ostype:       "alpine",
+				arch:         "amd64",
+				cores:        2,
+				memoryMiB:    1024,
+				swapMiB:      512,
+				unprivileged: 1,
+				features:     "nesting=1",
+				rootfs:       "local-lvm:vm-201-disk-0,size=8G",
+				mp0:          "local-lvm:vm-201-disk-1,mp=/var/lib/caddy,size=2G",
+				net0:         "name=eth0,bridge=vmbr0,firewall=1,hwaddr=BC:24:11:20:01:01,ip=dhcp,ip6=auto,type=veth",
+				onboot:       1,
+			},
+			lxcIfaces: newLXCInterfaces("bc:24:11:20:01:01", "10.10.10.54", 24, "2001:db8:10::54", 64),
 		},
 		{
 			guestType: "lxc",
@@ -287,6 +456,21 @@ func newMockServer(tokenID, secret string, delay time.Duration, logger *slog.Log
 			maxDisk:   17179869184,
 			baseCPU:   0.025,
 			baseMem:   536870912,
+			config: guestConfig{
+				description:  "Scheduled Proxmox backup worker",
+				ostype:       "debian",
+				arch:         "amd64",
+				cores:        2,
+				memoryMiB:    1024,
+				swapMiB:      1024,
+				unprivileged: 1,
+				features:     "nesting=1",
+				rootfs:       "local-lvm:vm-202-disk-0,size=16G",
+				mp0:          "local-lvm:vm-202-disk-1,mp=/mnt/backups,size=8G",
+				net0:         "name=eth0,bridge=vmbr0,firewall=1,hwaddr=BC:24:11:20:02:01,ip=10.10.10.202/24,gw=10.10.10.1,type=veth",
+				onboot:       0,
+			},
+			lxcIfaces: newLXCInterfaces("bc:24:11:20:02:01", "10.10.10.202", 24, "", 0),
 		},
 	}
 
@@ -388,6 +572,10 @@ func (s *mockServer) handler() http.Handler {
 	mux.HandleFunc("GET /api2/json/cluster/resources", s.handleClusterResources)
 	mux.HandleFunc("GET /api2/json/cluster/tasks", s.handleClusterTasks)
 	mux.HandleFunc("GET /api2/json/nodes/{node}/{type}/{vmid}/status/current", s.handleGuestStatus)
+	mux.HandleFunc("GET /api2/json/nodes/{node}/{type}/{vmid}/config", s.handleGuestConfig)
+	mux.HandleFunc("GET /api2/json/nodes/{node}/{type}/{vmid}/rrddata", s.handleGuestRRDData)
+	mux.HandleFunc("GET /api2/json/nodes/{node}/qemu/{vmid}/agent/network-get-interfaces", s.handleQEMUAgentInterfaces)
+	mux.HandleFunc("GET /api2/json/nodes/{node}/lxc/{vmid}/interfaces", s.handleLXCInterfaces)
 	mux.HandleFunc("POST /api2/json/nodes/{node}/{type}/{vmid}/status/{action}", s.handlePowerAction)
 	mux.HandleFunc("GET /api2/json/nodes/{node}/tasks/{upid}/status", s.handleTaskStatus)
 	mux.HandleFunc("GET /api2/json/nodes/{node}/tasks/{upid}/log", s.handleTaskLog)
@@ -483,22 +671,28 @@ func (s *mockServer) handleClusterTasks(w http.ResponseWriter, _ *http.Request) 
 	writeJSONData(w, http.StatusOK, out)
 }
 
-func (s *mockServer) handleGuestStatus(w http.ResponseWriter, r *http.Request) {
-	node := r.PathValue("node")
-	guestType := r.PathValue("type")
-	vmid, err := parsePositiveVMID(r.PathValue("vmid"))
+func (s *mockServer) parseGuestTarget(w http.ResponseWriter, node, guestType, rawVMID string) (string, bool) {
+	vmid, err := parsePositiveVMID(rawVMID)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
+		return "", false
 	}
 	if node != mockNodeName || (guestType != "qemu" && guestType != "lxc") {
 		writeJSONError(w, http.StatusNotFound, "guest not found")
+		return "", false
+	}
+	return guestKey(guestType, vmid), true
+}
+
+func (s *mockServer) handleGuestStatus(w http.ResponseWriter, r *http.Request) {
+	key, ok := s.parseGuestTarget(w, r.PathValue("node"), r.PathValue("type"), r.PathValue("vmid"))
+	if !ok {
 		return
 	}
 
 	s.mu.Lock()
-	g, ok := s.guests[guestKey(guestType, vmid)]
-	if !ok {
+	g, exists := s.guests[key]
+	if !exists {
 		s.mu.Unlock()
 		writeJSONError(w, http.StatusNotFound, "guest not found")
 		return
@@ -524,6 +718,99 @@ func (s *mockServer) handleGuestStatus(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 
 	writeJSONData(w, http.StatusOK, st)
+}
+
+func (s *mockServer) handleGuestConfig(w http.ResponseWriter, r *http.Request) {
+	key, ok := s.parseGuestTarget(w, r.PathValue("node"), r.PathValue("type"), r.PathValue("vmid"))
+	if !ok {
+		return
+	}
+
+	s.mu.Lock()
+	g, exists := s.guests[key]
+	if !exists {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusNotFound, "guest not found")
+		return
+	}
+	cfg := buildGuestConfigMap(g)
+	s.mu.Unlock()
+
+	writeJSONData(w, http.StatusOK, cfg)
+}
+
+func (s *mockServer) handleGuestRRDData(w http.ResponseWriter, r *http.Request) {
+	key, ok := s.parseGuestTarget(w, r.PathValue("node"), r.PathValue("type"), r.PathValue("vmid"))
+	if !ok {
+		return
+	}
+
+	timeframe := r.URL.Query().Get("timeframe")
+	if timeframe == "" {
+		timeframe = "hour"
+	}
+	if timeframe != "hour" && timeframe != "day" {
+		writeJSONError(w, http.StatusBadRequest, "invalid timeframe parameter")
+		return
+	}
+
+	s.mu.Lock()
+	g, exists := s.guests[key]
+	if !exists {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusNotFound, "guest not found")
+		return
+	}
+	points := buildRRDData(g, timeframe, time.Now().Unix())
+	s.mu.Unlock()
+
+	writeJSONData(w, http.StatusOK, points)
+}
+
+func (s *mockServer) handleQEMUAgentInterfaces(w http.ResponseWriter, r *http.Request) {
+	key, ok := s.parseGuestTarget(w, r.PathValue("node"), "qemu", r.PathValue("vmid"))
+	if !ok {
+		return
+	}
+
+	s.mu.Lock()
+	g, exists := s.guests[key]
+	if !exists {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusNotFound, "guest not found")
+		return
+	}
+	if g.status != "running" || g.agent != 1 {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusInternalServerError, "QEMU guest agent is not running")
+		return
+	}
+	ifaces := cloneQEMUAgentInterfaces(g.agentIfaces)
+	s.mu.Unlock()
+
+	writeJSONData(w, http.StatusOK, qemuAgentNetworkResult{Result: ifaces})
+}
+
+func (s *mockServer) handleLXCInterfaces(w http.ResponseWriter, r *http.Request) {
+	key, ok := s.parseGuestTarget(w, r.PathValue("node"), "lxc", r.PathValue("vmid"))
+	if !ok {
+		return
+	}
+
+	s.mu.Lock()
+	g, exists := s.guests[key]
+	if !exists {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusNotFound, "guest not found")
+		return
+	}
+	ifaces := make([]lxcInterface, 0)
+	if g.status == "running" {
+		ifaces = cloneLXCInterfaces(g.lxcIfaces)
+	}
+	s.mu.Unlock()
+
+	writeJSONData(w, http.StatusOK, ifaces)
 }
 
 func (s *mockServer) handlePowerAction(w http.ResponseWriter, r *http.Request) {
@@ -798,6 +1085,213 @@ func finishTaskError(t *taskState, reason string) {
 		LineNumber: len(t.logs) + 1,
 		Text:       "TASK ERROR: " + reason,
 	})
+}
+
+func newLXCInterfaces(hwaddr, ipv4 string, ipv4Prefix int, ipv6 string, ipv6Prefix int) []lxcInterface {
+	eth0Addrs := make([]lxcIPAddress, 0, 2)
+	eth0 := lxcInterface{
+		Name:   "eth0",
+		HWAddr: hwaddr,
+	}
+	if ipv4 != "" {
+		eth0.Inet = fmt.Sprintf("%s/%d", ipv4, ipv4Prefix)
+		eth0Addrs = append(eth0Addrs, lxcIPAddress{
+			IPAddress:     ipv4,
+			IPAddressType: "ipv4",
+			Prefix:        ipv4Prefix,
+		})
+	}
+	if ipv6 != "" {
+		eth0.Inet6 = fmt.Sprintf("%s/%d", ipv6, ipv6Prefix)
+		eth0Addrs = append(eth0Addrs, lxcIPAddress{
+			IPAddress:     ipv6,
+			IPAddressType: "ipv6",
+			Prefix:        ipv6Prefix,
+		})
+	}
+	eth0.IPAddresses = eth0Addrs
+
+	return []lxcInterface{
+		{
+			Name:   "lo",
+			HWAddr: "00:00:00:00:00:00",
+			Inet:   "127.0.0.1/8",
+			Inet6:  "::1/128",
+			IPAddresses: []lxcIPAddress{
+				{IPAddress: "127.0.0.1", IPAddressType: "ipv4", Prefix: 8},
+				{IPAddress: "::1", IPAddressType: "ipv6", Prefix: 128},
+			},
+		},
+		eth0,
+	}
+}
+
+func cloneQEMUAgentInterfaces(src []qemuAgentInterface) []qemuAgentInterface {
+	out := make([]qemuAgentInterface, len(src))
+	for i, iface := range src {
+		ips := make([]qemuAgentIPAddress, len(iface.IPAddresses))
+		copy(ips, iface.IPAddresses)
+		out[i] = qemuAgentInterface{
+			Name:            iface.Name,
+			HardwareAddress: iface.HardwareAddress,
+			IPAddresses:     ips,
+		}
+	}
+	return out
+}
+
+func cloneLXCInterfaces(src []lxcInterface) []lxcInterface {
+	out := make([]lxcInterface, len(src))
+	for i, iface := range src {
+		ips := make([]lxcIPAddress, len(iface.IPAddresses))
+		copy(ips, iface.IPAddresses)
+		out[i] = lxcInterface{
+			Name:        iface.Name,
+			HWAddr:      iface.HWAddr,
+			Inet:        iface.Inet,
+			Inet6:       iface.Inet6,
+			IPAddresses: ips,
+		}
+	}
+	return out
+}
+
+func buildGuestConfigMap(g *guestState) map[string]any {
+	cfg := map[string]any{
+		"cores":  g.config.cores,
+		"memory": g.config.memoryMiB,
+		"onboot": g.config.onboot,
+	}
+	if g.config.description != "" {
+		cfg["description"] = g.config.description
+	}
+	if g.config.ostype != "" {
+		cfg["ostype"] = g.config.ostype
+	}
+	if g.config.net0 != "" {
+		cfg["net0"] = g.config.net0
+	}
+	if g.tags != "" {
+		cfg["tags"] = g.tags
+	}
+	if g.template == 1 {
+		cfg["template"] = 1
+	}
+
+	if g.guestType == "qemu" {
+		cfg["name"] = g.name
+		cfg["sockets"] = g.config.sockets
+		cfg["agent"] = strconv.Itoa(g.agent)
+		if g.config.bios != "" {
+			cfg["bios"] = g.config.bios
+		}
+		if g.config.machine != "" {
+			cfg["machine"] = g.config.machine
+		}
+		if g.config.cpuModel != "" {
+			cfg["cpu"] = g.config.cpuModel
+		}
+		if g.config.scsihw != "" {
+			cfg["scsihw"] = g.config.scsihw
+		}
+		if g.config.scsi0 != "" {
+			cfg["scsi0"] = g.config.scsi0
+		}
+		if g.config.efidisk0 != "" {
+			cfg["efidisk0"] = g.config.efidisk0
+		}
+		if g.config.boot != "" {
+			cfg["boot"] = g.config.boot
+		}
+		return cfg
+	}
+
+	cfg["hostname"] = g.name
+	cfg["arch"] = g.config.arch
+	cfg["swap"] = g.config.swapMiB
+	cfg["unprivileged"] = g.config.unprivileged
+	if g.config.features != "" {
+		cfg["features"] = g.config.features
+	}
+	if g.config.rootfs != "" {
+		cfg["rootfs"] = g.config.rootfs
+	}
+	if g.config.mp0 != "" {
+		cfg["mp0"] = g.config.mp0
+	}
+	return cfg
+}
+
+func floatPtr(v float64) *float64 {
+	return &v
+}
+
+func buildRRDData(g *guestState, timeframe string, now int64) []rrdPoint {
+	count := 60
+	step := int64(60)
+	if timeframe == "day" {
+		count = 70
+		step = 1200
+	}
+
+	end := (now / step) * step
+	start := end - int64(count-1)*step
+
+	baseCPU := g.baseCPU
+	if baseCPU <= 0 {
+		baseCPU = 0.03
+	}
+	baseMem := float64(g.baseMem)
+	if baseMem <= 0 {
+		baseMem = float64(g.maxMem) / 2
+	}
+
+	points := make([]rrdPoint, count)
+	for i := 0; i < count; i++ {
+		ts := start + int64(i)*step
+		isGap := false
+		switch {
+		case g.template == 1:
+			isGap = true
+		case g.status == "stopped":
+			isGap = i >= count/3
+		default:
+			isGap = i >= 6 && i < 10
+		}
+
+		if isGap {
+			points[i] = rrdPoint{Time: ts}
+			continue
+		}
+
+		phase := float64(i)
+		seed := float64(g.vmid)
+		cpuWave := 1.0 + 0.35*math.Sin(phase*0.45+seed*0.7) + 0.15*math.Cos(phase*0.9)
+		cpuVal := math.Round(math.Max(0.001, math.Min(1.0, baseCPU*cpuWave))*10000) / 10000
+
+		memWave := 1.0 + 0.08*math.Sin(phase*0.25+seed*0.3)
+		memVal := math.Round(math.Max(0, math.Min(float64(g.maxMem), baseMem*memWave)))
+
+		netInVal := math.Round(math.Max(0, 12000*(1.0+0.5*math.Sin(phase*0.5+seed))))
+		netOutVal := math.Round(math.Max(0, 6500*(1.0+0.4*math.Cos(phase*0.4+seed))))
+		diskReadVal := math.Round(math.Max(0, 4096*(1.0+0.6*math.Sin(phase*0.3+1.0))))
+		diskWriteVal := math.Round(math.Max(0, 2048*(1.0+0.5*math.Cos(phase*0.35+0.5))))
+
+		points[i] = rrdPoint{
+			Time:      ts,
+			CPU:       floatPtr(cpuVal),
+			MaxCPU:    floatPtr(float64(g.maxCPU)),
+			Mem:       floatPtr(memVal),
+			MaxMem:    floatPtr(float64(g.maxMem)),
+			Disk:      floatPtr(float64(g.disk)),
+			MaxDisk:   floatPtr(float64(g.maxDisk)),
+			NetIn:     floatPtr(netInVal),
+			NetOut:    floatPtr(netOutVal),
+			DiskRead:  floatPtr(diskReadVal),
+			DiskWrite: floatPtr(diskWriteVal),
+		}
+	}
+	return points
 }
 
 func guestKey(guestType string, vmid int) string {

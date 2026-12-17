@@ -1,0 +1,26 @@
+{
+  "data": {
+    "name": "ubuntu-app",
+    "cores": 4,
+    "sockets": 1,
+    "cpu": "x86-64-v2-AES",
+    "memory": 4096,
+    "balloon": 2048,
+    "ostype": "l26",
+    "bios": "ovmf",
+    "machine": "q35",
+    "boot": "order=scsi0;net0",
+    "onboot": 1,
+    "agent": "1,fstrim_cloned_disks=1",
+    "description": "Primary Ubuntu application VM",
+    "tags": "prod;web",
+    "scsi0": "local-lvm:vm-100-disk-0,iothread=1,size=32G",
+    "efidisk0": "local-lvm:vm-100-disk-1,efitype=4m,pre-enrolled-keys=1,size=4M",
+    "net0": "virtio=BC:24:11:12:34:56,bridge=vmbr0,firewall=1,tag=10",
+    "net1": "e1000=BC:24:11:65:43:21,bridge=vmbr1",
+    "scsihw": "virtio-scsi-single",
+    "template": 0,
+    "cipassword": "super-secret-cloudinit-pw",
+    "sshkeys": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleTestKeyNotReal"
+  }
+}

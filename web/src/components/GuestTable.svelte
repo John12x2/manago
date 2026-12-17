@@ -1,5 +1,6 @@
 <script lang="ts">
   import { formatBytes, formatPercent, formatUptime } from '../lib/format.ts';
+  import { buildGuestPath, buildProxmoxGuestUrl } from '../lib/routes.ts';
   import type { GuestStatus, GuestSummary, PowerAction, SortDir, SortField } from '../lib/types.ts';
 
   interface Props {
@@ -10,12 +11,14 @@
     activeTag: string;
     showNode?: boolean;
     readOnly?: boolean;
+    proxmoxUrl?: string;
     selectedIds: Set<string>;
     sort: SortField;
     dir: SortDir;
     onSort: (field: SortField) => void;
     onToggleSelect: (id: string) => void;
     onPowerAction: (guest: GuestSummary, action: PowerAction) => void;
+    onOpenDetail: (guest: GuestSummary) => void;
     onToggleTag: (tag: string) => void;
     onClearFilters: () => void;
   }
@@ -41,12 +44,14 @@
     activeTag,
     showNode = true,
     readOnly = false,
+    proxmoxUrl,
     selectedIds,
     sort,
     dir,
     onSort,
     onToggleSelect,
     onPowerAction,
+    onOpenDetail,
     onToggleTag,
     onClearFilters,
   }: Props = $props();
@@ -133,7 +138,7 @@
   }
 
   function secondaryActionsFor(guest: GuestSummary): SecondaryAction[] {
-    if (guest.template || isTransient(guest.status)) {
+    if (readOnly || guest.template || isTransient(guest.status)) {
       return [];
     }
     if (guest.status === 'running') {
@@ -183,6 +188,11 @@
   function handleMenuAction(guest: GuestSummary, action: PowerAction): void {
     closeMenu(false);
     onPowerAction(guest, action);
+  }
+
+  function handleMenuDetail(guest: GuestSummary): void {
+    closeMenu(false);
+    onOpenDetail(guest);
   }
 
   function handleWindowKeydown(event: KeyboardEvent): void {
@@ -340,8 +350,10 @@
           {@const primary = primaryActionFor(guest)}
           {@const secondary = secondaryActionsFor(guest)}
           {@const disabled = isActionDisabled(guest)}
+          {@const transient = isTransient(guest.status)}
+          {@const extUrl = buildProxmoxGuestUrl(proxmoxUrl, guest.type, guest.vmid)}
           {@const selected = !guest.template && selectedIds.has(key)}
-          {@const menuOpen = openMenu?.key === key && !disabled}
+          {@const menuOpen = openMenu?.key === key && !transient}
           <tr data-selected={selected}>
             <td class="col-select">
               {#if !guest.template}
@@ -407,7 +419,18 @@
             <td>
               <div class="table-name-cell">
                 <div class="table-name-top">
-                  <span class="table-guest-name">{displayName}</span>
+                  <a
+                    class="guest-detail-link table-guest-name"
+                    href={buildGuestPath(guest.node, guest.type, guest.vmid)}
+                    onclick={(e) => {
+                      if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                        e.preventDefault();
+                        onOpenDetail(guest);
+                      }
+                    }}
+                  >
+                    {displayName}
+                  </a>
                   <span class="type-badge" data-type={guest.type}>
                     {guestTypeLabel(guest.type)}
                   </span>
@@ -443,8 +466,8 @@
             </td>
             <td class="mono-cell">{uptimeText}</td>
             <td class="col-actions">
-              {#if !guest.template}
-                <div class="table-actions">
+              <div class="table-actions">
+                {#if !guest.template}
                   <button
                     type="button"
                     class={primary.kind === 'primary'
@@ -456,51 +479,69 @@
                   >
                     <span>{primary.label}</span>
                   </button>
+                {/if}
 
-                  {#if secondary.length > 0}
-                    <div class="action-menu-wrap" data-open={menuOpen}>
+                <div class="action-menu-wrap" data-open={menuOpen}>
+                  <button
+                    type="button"
+                    class="btn-secondary kebab-btn"
+                    disabled={transient}
+                    aria-haspopup="menu"
+                    aria-expanded={menuOpen}
+                    aria-label={`More actions for ${displayName} (#${guest.vmid})`}
+                    onclick={(e) => toggleMenu(key, e.currentTarget)}
+                  >
+                    <svg class="icon-sm" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                      <path
+                        d="M10 3a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3ZM10 8.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3ZM11.5 15.5a1.5 1.5 0 1 0-3 0 1.5 1.5 0 0 0 3 0Z"
+                      />
+                    </svg>
+                  </button>
+
+                  {#if menuOpen && openMenu}
+                    <div
+                      class="action-menu action-menu-fixed"
+                      role="menu"
+                      aria-label={`Actions for ${displayName}`}
+                      style:top={`${openMenu.top}px`}
+                      style:right={`${openMenu.right}px`}
+                      data-open-up={openMenu.openUp}
+                    >
                       <button
                         type="button"
-                        class="btn-secondary kebab-btn"
-                        {disabled}
-                        aria-haspopup="menu"
-                        aria-expanded={menuOpen}
-                        aria-label={`More actions for ${displayName} (#${guest.vmid})`}
-                        onclick={(e) => toggleMenu(key, e.currentTarget)}
+                        role="menuitem"
+                        class="action-menu-item"
+                        onclick={() => handleMenuDetail(guest)}
                       >
-                        <svg class="icon-sm" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
-                          <path
-                            d="M10 3a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3ZM10 8.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3ZM11.5 15.5a1.5 1.5 0 1 0-3 0 1.5 1.5 0 0 0 3 0Z"
-                          />
-                        </svg>
+                        Details
                       </button>
-
-                      {#if menuOpen && openMenu}
-                        <div
-                          class="action-menu action-menu-fixed"
-                          role="menu"
-                          aria-label={`Actions for ${displayName}`}
-                          style:top={`${openMenu.top}px`}
-                          style:right={`${openMenu.right}px`}
-                          data-open-up={openMenu.openUp}
+                      {#if extUrl}
+                        <a
+                          role="menuitem"
+                          class="action-menu-item"
+                          href={extUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onclick={() => closeMenu(false)}
                         >
-                          {#each secondary as item (item.action)}
-                            <button
-                              type="button"
-                              role="menuitem"
-                              class="action-menu-item"
-                              data-danger={item.danger}
-                              onclick={() => handleMenuAction(guest, item.action)}
-                            >
-                              {item.label}
-                            </button>
-                          {/each}
-                        </div>
+                          Open in Proxmox
+                        </a>
                       {/if}
+                      {#each secondary as item (item.action)}
+                        <button
+                          type="button"
+                          role="menuitem"
+                          class="action-menu-item"
+                          data-danger={item.danger}
+                          onclick={() => handleMenuAction(guest, item.action)}
+                        >
+                          {item.label}
+                        </button>
+                      {/each}
                     </div>
                   {/if}
                 </div>
-              {/if}
+              </div>
             </td>
           </tr>
         {/each}

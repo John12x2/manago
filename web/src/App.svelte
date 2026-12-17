@@ -4,6 +4,7 @@
   import ConfirmDialog from './components/ConfirmDialog.svelte';
   import FilterBar from './components/FilterBar.svelte';
   import GuestCards from './components/GuestCards.svelte';
+  import GuestDetail from './components/GuestDetail.svelte';
   import GuestTable from './components/GuestTable.svelte';
   import NodeSummaryStrip from './components/NodeSummaryStrip.svelte';
   import TasksDrawer from './components/TasksDrawer.svelte';
@@ -19,11 +20,13 @@
     parseFilterState,
     serializeFilterState,
   } from './lib/format.ts';
+  import { buildGuestPath, parseAppRoute, type AppRoute } from './lib/routes.ts';
   import { connectEvents } from './lib/sse.ts';
   import { applyTheme, getStoredTheme } from './lib/theme.ts';
   import type {
     BulkPowerTarget,
     FilterState,
+    GuestDetailTab,
     GuestSummary,
     PowerAction,
     Snapshot,
@@ -57,11 +60,23 @@
 
   const TOAST_AUTO_DISMISS_MS = 7000;
 
+  const initialRoute: AppRoute =
+    typeof window !== 'undefined'
+      ? parseAppRoute(window.location.pathname, window.location.search)
+      : { kind: 'dashboard' };
+  const initialFilterState = parseFilterState(
+    typeof window !== 'undefined' && initialRoute.kind === 'dashboard'
+      ? window.location.search
+      : '',
+  );
+
   let snapshot = $state<Snapshot | null>(null);
   let streamState = $state<StreamState>('connecting');
   let theme = $state<ThemeMode>(getStoredTheme());
-  let filterState = $state<FilterState>(
-    parseFilterState(typeof window !== 'undefined' ? window.location.search : ''),
+  let route = $state<AppRoute>(initialRoute);
+  let filterState = $state<FilterState>(initialFilterState);
+  let lastDashboardSearch = $state<string>(
+    initialRoute.kind === 'dashboard' ? serializeFilterState(initialFilterState) : '',
   );
   let nowMs = $state<number>(Date.now());
 
@@ -106,6 +121,23 @@
   let activeTasksCount = $derived(
     Math.max(drawerOpen ? drawerRunningCount : 0, Object.keys(optimisticStatus).length),
   );
+  let activeLiveGuest = $derived.by(() => {
+    if (route.kind !== 'guest') {
+      return null;
+    }
+    const currentRoute = route;
+    const match = allGuests.find(
+      (g) =>
+        g.node === currentRoute.node &&
+        g.type === currentRoute.type &&
+        g.vmid === currentRoute.vmid,
+    );
+    if (!match) {
+      return null;
+    }
+    const override = optimisticStatus[guestKey(match)];
+    return override ? { ...match, status: override } : match;
+  });
 
   function guestKey(guest: GuestSummary): string {
     return guest.id || `${guest.type}/${guest.vmid}`;
@@ -435,10 +467,52 @@
 
   function updateFilterState(next: FilterState): void {
     filterState = next;
-    if (typeof window !== 'undefined') {
-      const target = serializeFilterState(next) || window.location.pathname;
-      window.history.replaceState(null, '', target);
+    const search = serializeFilterState(next);
+    lastDashboardSearch = search;
+    if (typeof window !== 'undefined' && route.kind === 'dashboard') {
+      window.history.replaceState(null, '', `/${search}`);
     }
+  }
+
+  function navigateToGuest(guest: GuestSummary, tab: GuestDetailTab = 'overview'): void {
+    if (route.kind === 'dashboard') {
+      lastDashboardSearch = serializeFilterState(filterState);
+    }
+    const guestType: 'qemu' | 'lxc' = guest.type === 'lxc' ? 'lxc' : 'qemu';
+    const nextPath = buildGuestPath(guest.node, guestType, guest.vmid, tab);
+    if (typeof window !== 'undefined') {
+      window.history.pushState(null, '', nextPath);
+      window.scrollTo({ top: 0 });
+    }
+    route = {
+      kind: 'guest',
+      node: guest.node,
+      type: guestType,
+      vmid: guest.vmid,
+      tab,
+    };
+  }
+
+  function navigateToDashboard(): void {
+    if (typeof window !== 'undefined') {
+      window.history.pushState(null, '', `/${lastDashboardSearch}`);
+      window.scrollTo({ top: 0 });
+    }
+    route = { kind: 'dashboard' };
+  }
+
+  function handleGuestTabChange(nextTab: GuestDetailTab): void {
+    if (route.kind !== 'guest' || route.tab === nextTab) {
+      return;
+    }
+    const nextPath = buildGuestPath(route.node, route.type, route.vmid, nextTab);
+    if (typeof window !== 'undefined') {
+      window.history.pushState(null, '', nextPath);
+    }
+    route = {
+      ...route,
+      tab: nextTab,
+    };
   }
 
   function handleToggleTag(tag: string): void {
@@ -512,7 +586,13 @@
 
   onMount(() => {
     const handlePopState = (): void => {
-      filterState = parseFilterState(window.location.search);
+      const nextRoute = parseAppRoute(window.location.pathname, window.location.search);
+      route = nextRoute;
+      if (nextRoute.kind === 'dashboard') {
+        const nextFilters = parseFilterState(window.location.search);
+        filterState = nextFilters;
+        lastDashboardSearch = serializeFilterState(nextFilters);
+      }
     };
 
     window.addEventListener('popstate', handlePopState);
@@ -652,61 +732,81 @@
       </div>
     {/if}
 
-    <NodeSummaryStrip {nodes} loading={!hasReceivedInitial} />
-
-    <FilterBar
-      {filterState}
-      {availableTags}
-      filteredCount={filteredGuests.length}
-      {totalCount}
-      {readOnly}
-      selectableCount={selectableFilteredKeys.length}
-      allSelected={allVisibleSelected}
-      onToggleSelectAll={handleToggleSelectAll}
-      onChange={updateFilterState}
-      onClear={handleClearFilters}
-    />
-
-    <BulkActionBar
-      selectedCount={selectedIds.size}
-      {readOnly}
-      onAction={handleBulkPowerRequest}
-      onClear={handleClearSelection}
-    />
-
-    {#if filterState.view === 'table'}
-      <GuestTable
-        guests={filteredGuests}
-        {totalCount}
-        loading={!hasReceivedInitial}
-        hasFilters={activeFilters}
-        activeTag={filterState.tag}
-        showNode={nodes.length > 1}
+    {#if route.kind === 'guest'}
+      <GuestDetail
+        node={route.node}
+        type={route.type}
+        vmid={route.vmid}
+        tab={route.tab}
+        liveGuest={activeLiveGuest}
+        proxmoxUrl={snapshot?.proxmox_url}
         {readOnly}
-        {selectedIds}
-        sort={filterState.sort}
-        dir={filterState.dir}
-        onSort={handleTableSort}
-        onToggleSelect={handleToggleSelect}
+        onBack={navigateToDashboard}
+        onTabChange={handleGuestTabChange}
         onPowerAction={handleSinglePowerRequest}
-        onToggleTag={handleToggleTag}
-        onClearFilters={handleClearFilters}
+        onViewTask={(node, upid) => openTasksDrawer({ node, upid })}
       />
     {:else}
-      <GuestCards
-        guests={filteredGuests}
+      <NodeSummaryStrip {nodes} loading={!hasReceivedInitial} />
+
+      <FilterBar
+        {filterState}
+        {availableTags}
+        filteredCount={filteredGuests.length}
         {totalCount}
-        loading={!hasReceivedInitial}
-        hasFilters={activeFilters}
-        activeTag={filterState.tag}
-        showNode={nodes.length > 1}
         {readOnly}
-        {selectedIds}
-        onToggleSelect={handleToggleSelect}
-        onPowerAction={handleSinglePowerRequest}
-        onToggleTag={handleToggleTag}
-        onClearFilters={handleClearFilters}
+        selectableCount={selectableFilteredKeys.length}
+        allSelected={allVisibleSelected}
+        onToggleSelectAll={handleToggleSelectAll}
+        onChange={updateFilterState}
+        onClear={handleClearFilters}
       />
+
+      <BulkActionBar
+        selectedCount={selectedIds.size}
+        {readOnly}
+        onAction={handleBulkPowerRequest}
+        onClear={handleClearSelection}
+      />
+
+      {#if filterState.view === 'table'}
+        <GuestTable
+          guests={filteredGuests}
+          {totalCount}
+          loading={!hasReceivedInitial}
+          hasFilters={activeFilters}
+          activeTag={filterState.tag}
+          showNode={nodes.length > 1}
+          {readOnly}
+          proxmoxUrl={snapshot?.proxmox_url}
+          {selectedIds}
+          sort={filterState.sort}
+          dir={filterState.dir}
+          onSort={handleTableSort}
+          onToggleSelect={handleToggleSelect}
+          onPowerAction={handleSinglePowerRequest}
+          onOpenDetail={(guest) => navigateToGuest(guest)}
+          onToggleTag={handleToggleTag}
+          onClearFilters={handleClearFilters}
+        />
+      {:else}
+        <GuestCards
+          guests={filteredGuests}
+          {totalCount}
+          loading={!hasReceivedInitial}
+          hasFilters={activeFilters}
+          activeTag={filterState.tag}
+          showNode={nodes.length > 1}
+          {readOnly}
+          proxmoxUrl={snapshot?.proxmox_url}
+          {selectedIds}
+          onToggleSelect={handleToggleSelect}
+          onPowerAction={handleSinglePowerRequest}
+          onOpenDetail={(guest) => navigateToGuest(guest)}
+          onToggleTag={handleToggleTag}
+          onClearFilters={handleClearFilters}
+        />
+      {/if}
     {/if}
   </main>
 </div>

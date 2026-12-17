@@ -3,6 +3,7 @@ import type {
   GuestSummary,
   GuestTypeFilter,
   PowerAction,
+  RRDTimeframe,
   SortDir,
   SortField,
   StatusFilter,
@@ -41,6 +42,11 @@ export function formatBytes(bytes: number): string {
 
   const fixed = value >= 100 ? value.toFixed(0) : value.toFixed(1);
   return `${fixed.replace(/\.0$/, '')} ${BYTE_UNITS[unitIndex]}`;
+}
+
+/** Formats a byte-per-second throughput rate using binary IEC units. */
+export function formatByteRate(bytesPerSec: number): string {
+  return `${formatBytes(bytesPerSec)}/s`;
 }
 
 /** Formats a 0..1 ratio as a percentage string with one decimal place. */
@@ -348,4 +354,61 @@ export function formatUnixTimestamp(sec: number): string {
     return '—';
   }
   return date.toLocaleString();
+}
+
+const OS_TYPE_LABELS: Record<string, string> = {
+  l26: 'Linux 6.x / 2.6+',
+  l24: 'Linux 2.4',
+  win11: 'Windows 11',
+  win10: 'Windows 10',
+  win8: 'Windows 8 / 2012',
+  win7: 'Windows 7 / 2008 R2',
+  wvista: 'Windows Vista / 2008',
+  wxp: 'Windows XP',
+  w2k8: 'Windows Server 2008',
+  w2k3: 'Windows Server 2003',
+  w2k: 'Windows 2000',
+  solaris: 'Solaris',
+  debian: 'Debian',
+  ubuntu: 'Ubuntu',
+  alpine: 'Alpine Linux',
+  archlinux: 'Arch Linux',
+  centos: 'CentOS',
+  rocky: 'Rocky Linux',
+  alma: 'AlmaLinux',
+  fedora: 'Fedora',
+  opensuse: 'openSUSE',
+  gentoo: 'Gentoo',
+  nixos: 'NixOS',
+  devuan: 'Devuan',
+  unmanaged: 'Unmanaged',
+  other: 'Other',
+};
+
+/** Maps a Proxmox OS type code to a human-readable OS label. */
+export function formatOSType(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return '—';
+  }
+  const key = trimmed.toLowerCase();
+  if (Object.hasOwn(OS_TYPE_LABELS, key)) {
+    return OS_TYPE_LABELS[key];
+  }
+  return trimmed;
+}
+
+/** Formats a Unix timestamp in seconds as 24-hour HH:MM for RRD chart axes. */
+export function formatChartTime(unixSec: number, timeframe: RRDTimeframe): string {
+  void timeframe;
+  if (!Number.isFinite(unixSec) || unixSec <= 0) {
+    return '—';
+  }
+  const date = new Date(unixSec * 1000);
+  if (Number.isNaN(date.getTime())) {
+    return '—';
+  }
+  const hours = String(date.getHours()).padStart(2, '0');
+  const minutes = String(date.getMinutes()).padStart(2, '0');
+  return `${hours}:${minutes}`;
 }

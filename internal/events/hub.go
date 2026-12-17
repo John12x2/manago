@@ -76,10 +76,18 @@ type Snapshot struct {
 	PollIntervalSeconds int            `json:"poll_interval_seconds"`
 	LastUpdated         *time.Time     `json:"last_updated"`
 	Error               string         `json:"error"`
+	ProxmoxURL          string         `json:"proxmox_url,omitempty"`
 }
 
 // Option configures optional Hub parameters.
 type Option func(*Hub)
+
+// WithProxmoxURL sets the sanitized Proxmox origin URL included in published Snapshots.
+func WithProxmoxURL(rawURL string) Option {
+	return func(h *Hub) {
+		h.proxmoxURL = proxmox.SanitizeOriginURL(rawURL)
+	}
+}
 
 func withMinPollInterval(d time.Duration) Option {
 	return func(h *Hub) {
@@ -137,6 +145,7 @@ type Hub struct {
 	maxBackoff       time.Duration
 	pollTimeout      time.Duration
 	taskPollInterval time.Duration
+	proxmoxURL       string
 	logger           *slog.Logger
 
 	mu          sync.RWMutex
@@ -196,6 +205,7 @@ func NewHub(fetcher ResourceFetcher, pollInterval time.Duration, readOnly bool, 
 		ReadOnly:            readOnly,
 		PollIntervalSeconds: int(pollInterval / time.Second),
 		LastUpdated:         nil,
+		ProxmoxURL:          h.proxmoxURL,
 	}
 	if fetcher == nil {
 		initial.Error = unconfiguredErrMsg
@@ -417,6 +427,7 @@ func (h *Hub) recordPollSuccess(nodes []NodeSummary, guests []GuestSummary, now 
 		PollIntervalSeconds: h.snapshot.PollIntervalSeconds,
 		LastUpdated:         &nowUTC,
 		Error:               "",
+		ProxmoxURL:          h.proxmoxURL,
 	}
 	h.broadcastLocked(next)
 	h.mu.Unlock()
@@ -603,5 +614,6 @@ func cloneSnapshot(s Snapshot) Snapshot {
 		PollIntervalSeconds: s.PollIntervalSeconds,
 		LastUpdated:         lastUpdated,
 		Error:               s.Error,
+		ProxmoxURL:          s.ProxmoxURL,
 	}
 }

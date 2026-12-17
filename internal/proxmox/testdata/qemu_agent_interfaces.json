@@ -1,0 +1,43 @@
+{
+  "data": {
+    "result": [
+      {
+        "name": "lo",
+        "hardware-address": "00:00:00:00:00:00",
+        "ip-addresses": [
+          {
+            "ip-address": "127.0.0.1",
+            "ip-address-type": "ipv4",
+            "prefix": 8
+          },
+          {
+            "ip-address": "::1",
+            "ip-address-type": "ipv6",
+            "prefix": 128
+          }
+        ]
+      },
+      {
+        "name": "eth0",
+        "hardware-address": "bc:24:11:12:34:56",
+        "ip-addresses": [
+          {
+            "ip-address": "192.168.1.42",
+            "ip-address-type": "ipv4",
+            "prefix": 24
+          },
+          {
+            "ip-address": "2001:db8:1::42",
+            "ip-address-type": "ipv6",
+            "prefix": 64
+          },
+          {
+            "ip-address": "fe80::be24:11ff:fe12:3456",
+            "ip-address-type": "ipv6",
+            "prefix": 64
+          }
+        ]
+      }
+    ]
+  }
+}

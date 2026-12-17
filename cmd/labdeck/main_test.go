@@ -217,8 +217,40 @@ func TestBuildHub(t *testing.T) {
 		if snap.Configured || snap.Connected {
 			t.Fatalf("expected Configured=false, Connected=false, got %+v", snap)
 		}
+		if snap.ProxmoxURL != "" {
+			t.Fatalf("expected empty ProxmoxURL when unconfigured, got %q", snap.ProxmoxURL)
+		}
 		if !strings.Contains(logBuf.String(), "unconfigured mode") {
 			t.Fatalf("expected unconfigured mode log, got %q", logBuf.String())
+		}
+	})
+
+	t.Run("configured sets sanitized ProxmoxURL on hub snapshot", func(t *testing.T) {
+		cfg := config.ProxmoxConfig{
+			URL:          "https://admin:secret@pve.lab.local:8006/api2/json?token=abc#frag",
+			TokenID:      testTokenID,
+			TokenSecret:  config.Secret(testTokenSecret),
+			PollInterval: config.Duration(5 * time.Second),
+			ReadOnly:     true,
+		}
+		hub, client, err := buildHub(cfg, discardLogger())
+		if err != nil {
+			t.Fatalf("buildHub configured error: %v", err)
+		}
+		if client == nil {
+			t.Fatal("expected non-nil client when configured")
+		}
+		snap := hub.Snapshot()
+		if !snap.Configured {
+			t.Fatal("expected Configured=true")
+		}
+		if snap.ProxmoxURL != "https://pve.lab.local:8006" {
+			t.Fatalf("snap.ProxmoxURL = %q, want %q", snap.ProxmoxURL, "https://pve.lab.local:8006")
+		}
+		for _, forbidden := range []string{"admin", "secret", testTokenSecret, "/api2", "token=abc", "#frag"} {
+			if strings.Contains(snap.ProxmoxURL, forbidden) {
+				t.Fatalf("snap.ProxmoxURL leaked %q: %q", forbidden, snap.ProxmoxURL)
+			}
 		}
 	})
 

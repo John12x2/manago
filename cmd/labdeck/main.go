@@ -151,7 +151,7 @@ func buildHub(cfg config.ProxmoxConfig, logger *slog.Logger) (*events.Hub, *prox
 		if err != nil {
 			return nil, nil, err
 		}
-		return events.NewHub(client, time.Duration(cfg.PollInterval), cfg.ReadOnly, logger), client, nil
+		return events.NewHub(client, time.Duration(cfg.PollInterval), cfg.ReadOnly, logger, events.WithProxmoxURL(client.BaseURL())), client, nil
 	}
 	if logger != nil {
 		logger.Info("Proxmox connection not configured; starting in unconfigured mode")

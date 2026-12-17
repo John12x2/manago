@@ -6,7 +6,10 @@ import {
   defaultFilterState,
   filterAndSortGuests,
   formatActionLabel,
+  formatByteRate,
   formatBytes,
+  formatChartTime,
+  formatOSType,
   formatPercent,
   formatRelativeTime,
   formatTaskDuration,
@@ -309,4 +312,56 @@ test('formatUnixTimestamp formats valid Unix seconds and handles non-positive/in
 
   const sample = 1765454400; // 2025-12-11T12:00:00Z
   assert.equal(formatUnixTimestamp(sample), new Date(sample * 1000).toLocaleString());
+});
+
+test('formatByteRate formats IEC throughput rates and clamps invalid values', () => {
+  assert.equal(formatByteRate(0), '0 B/s');
+  assert.equal(formatByteRate(-128), '0 B/s');
+  assert.equal(formatByteRate(Number.NaN), '0 B/s');
+  assert.equal(formatByteRate(Number.POSITIVE_INFINITY), '0 B/s');
+  assert.equal(formatByteRate(512), '512 B/s');
+  assert.equal(formatByteRate(1536), '1.5 KiB/s');
+  assert.equal(formatByteRate(1.4 * 1024 * 1024), '1.4 MiB/s');
+  assert.equal(formatByteRate(2 * 1024 * 1024 * 1024), '2 GiB/s');
+});
+
+test('formatOSType maps known Proxmox OS codes and falls back safely', () => {
+  const known: Array<[string, string]> = [
+    ['l26', 'Linux 6.x / 2.6+'],
+    ['l24', 'Linux 2.4'],
+    ['win11', 'Windows 11'],
+    ['win10', 'Windows 10'],
+    ['debian', 'Debian'],
+    ['ubuntu', 'Ubuntu'],
+    ['alpine', 'Alpine Linux'],
+    ['archlinux', 'Arch Linux'],
+    ['centos', 'CentOS'],
+    ['rocky', 'Rocky Linux'],
+    ['fedora', 'Fedora'],
+    ['nixos', 'NixOS'],
+    ['other', 'Other'],
+  ];
+  for (const [raw, expected] of known) {
+    assert.equal(formatOSType(raw), expected);
+  }
+
+  assert.equal(formatOSType(''), '—');
+  assert.equal(formatOSType('   '), '—');
+  assert.equal(formatOSType('freebsd'), 'freebsd');
+  assert.equal(formatOSType('toString'), 'toString');
+});
+
+test('formatChartTime formats valid Unix seconds as 24-hour HH:MM and handles invalid values', () => {
+  assert.equal(formatChartTime(0, 'hour'), '—');
+  assert.equal(formatChartTime(-10, 'day'), '—');
+  assert.equal(formatChartTime(Number.NaN, 'hour'), '—');
+  assert.equal(formatChartTime(Number.POSITIVE_INFINITY, 'day'), '—');
+
+  const sampleDate = new Date(2026, 5, 15, 7, 5, 0);
+  const sampleSec = Math.floor(sampleDate.getTime() / 1000);
+  assert.equal(formatChartTime(sampleSec, 'hour'), '07:05');
+
+  const eveningDate = new Date(2026, 5, 15, 21, 45, 0);
+  const eveningSec = Math.floor(eveningDate.getTime() / 1000);
+  assert.equal(formatChartTime(eveningSec, 'day'), '21:45');
 });

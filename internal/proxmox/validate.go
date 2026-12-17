@@ -43,6 +43,16 @@ const (
 	ActionReboot PowerAction = "reboot"
 )
 
+// RRDTimeframe identifies an allowed Proxmox RRD metric aggregation window.
+type RRDTimeframe string
+
+const (
+	// TimeframeHour requests the 1-hour RRD data window.
+	TimeframeHour RRDTimeframe = "hour"
+	// TimeframeDay requests the 24-hour RRD data window.
+	TimeframeDay RRDTimeframe = "day"
+)
+
 func isASCIILetter(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
@@ -130,6 +140,34 @@ func ValidatePowerAction(a PowerAction) error {
 	default:
 		return fmt.Errorf("%w: unsupported power action %q", ErrInvalidInput, a)
 	}
+}
+
+// ValidateRRDTimeframe checks that tf is an allowlisted RRD timeframe ("hour" or "day").
+func ValidateRRDTimeframe(tf RRDTimeframe) error {
+	switch tf {
+	case TimeframeHour, TimeframeDay:
+		return nil
+	default:
+		return fmt.Errorf("%w: unsupported RRD timeframe %q", ErrInvalidInput, tf)
+	}
+}
+
+// SanitizeOriginURL parses raw, accepts only http or https schemes with a non-empty host,
+// and returns scheme://host with userinfo, path, query, and fragment stripped.
+// Returns "" on invalid or empty input.
+func SanitizeOriginURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return ""
+	}
+	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return ""
+	}
+	return parsed.Scheme + "://" + parsed.Host
 }
 
 // ValidateSnapshotName checks that name is 1..40 characters, starts with an ASCII letter,

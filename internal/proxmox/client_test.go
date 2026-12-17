@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -658,6 +659,324 @@ func TestErrorMappingSanitizationAndLimits(t *testing.T) {
 		}
 		if !strings.Contains(logged, srv.URL) || !strings.Contains(logged, "read_only=true") {
 			t.Fatalf("slog output missing expected metadata: %q", logged)
+		}
+	})
+}
+
+func TestValidateRRDTimeframeAndSanitizeOriginURL(t *testing.T) {
+	t.Run("ValidateRRDTimeframe", func(t *testing.T) {
+		if err := ValidateRRDTimeframe(TimeframeHour); err != nil {
+			t.Fatalf("ValidateRRDTimeframe(hour) error: %v", err)
+		}
+		if err := ValidateRRDTimeframe(TimeframeDay); err != nil {
+			t.Fatalf("ValidateRRDTimeframe(day) error: %v", err)
+		}
+		for _, bad := range []RRDTimeframe{"", "week", "month", "year", "hour;drop"} {
+			if err := ValidateRRDTimeframe(bad); !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("ValidateRRDTimeframe(%q) error = %v, want ErrInvalidInput", bad, err)
+			}
+		}
+	})
+
+	t.Run("SanitizeOriginURL", func(t *testing.T) {
+		cases := []struct {
+			raw  string
+			want string
+		}{
+			{raw: "https://user:pass@pve.lab:8006/api2/json?foo=bar#frag", want: "https://pve.lab:8006"},
+			{raw: "  http://192.168.1.10:8006/extra/path  ", want: "http://192.168.1.10:8006"},
+			{raw: "HTTPS://PVE.Example.com", want: "https://PVE.Example.com"},
+			{raw: "ftp://pve.lab:21/files", want: ""},
+			{raw: "javascript:alert(1)", want: ""},
+			{raw: "/relative/path", want: ""},
+			{raw: "https://", want: ""},
+			{raw: "", want: ""},
+		}
+		for _, tc := range cases {
+			if got := SanitizeOriginURL(tc.raw); got != tc.want {
+				t.Fatalf("SanitizeOriginURL(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("Client BaseURL returns sanitized origin", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		defer srv.Close()
+
+		c, err := NewClient(config.ProxmoxConfig{
+			URL:         "https://user:secret@" + strings.TrimPrefix(srv.URL, "https://") + "/api2/json?x=1#y",
+			TokenID:     testTokenID,
+			TokenSecret: config.Secret(testTokenSecret),
+			TLS:         config.TLSConfig{CertFingerprint: certSHA256Hex(srv.Certificate())},
+		})
+		if err != nil {
+			t.Fatalf("NewClient() error: %v", err)
+		}
+		if got := c.BaseURL(); got != srv.URL {
+			t.Fatalf("BaseURL() = %q, want %q", got, srv.URL)
+		}
+		var nilClient *Client
+		if got := nilClient.BaseURL(); got != "" {
+			t.Fatalf("(*Client)(nil).BaseURL() = %q, want empty", got)
+		}
+	})
+}
+
+func TestGuestConfigRRDAndInterfaces(t *testing.T) {
+	qemuCfgJSON := loadFixture(t, "qemu_config.json")
+	lxcCfgJSON := loadFixture(t, "lxc_config.json")
+	rrdHourJSON := loadFixture(t, "rrddata_hour.json")
+	qemuAgentIfacesJSON := loadFixture(t, "qemu_agent_interfaces.json")
+	lxcIfacesJSON := loadFixture(t, "lxc_interfaces.json")
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api2/json/nodes/pve/qemu/100/config":
+			_, _ = w.Write(qemuCfgJSON)
+		case "/api2/json/nodes/pve/lxc/200/config":
+			_, _ = w.Write(lxcCfgJSON)
+		case "/api2/json/nodes/pve/qemu/100/rrddata":
+			q := r.URL.Query()
+			if q.Get("timeframe") != "hour" || q.Get("cf") != "AVERAGE" {
+				t.Errorf("rrddata query = %v, want timeframe=hour&cf=AVERAGE", q)
+			}
+			_, _ = w.Write(rrdHourJSON)
+		case "/api2/json/nodes/pve/qemu/100/agent/network-get-interfaces":
+			_, _ = w.Write(qemuAgentIfacesJSON)
+		case "/api2/json/nodes/pve/lxc/200/interfaces":
+			_, _ = w.Write(lxcIfacesJSON)
+		default:
+			t.Errorf("unexpected path: %q", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := newPinnedTestClient(t, srv, true)
+	ctx := context.Background()
+
+	t.Run("GuestConfig QEMU strips sensitive keys and sorts disks and NICs", func(t *testing.T) {
+		cfg, err := c.GuestConfig(ctx, "pve", GuestQEMU, 100)
+		if err != nil {
+			t.Fatalf("GuestConfig(qemu) error: %v", err)
+		}
+		if cfg.Name != "ubuntu-app" || cfg.Cores != 4 || cfg.Sockets != 1 || cfg.CPUType != "x86-64-v2-AES" {
+			t.Fatalf("unexpected CPU/name fields: %+v", cfg)
+		}
+		if cfg.MemoryMB != 4096 || cfg.BalloonMB != 2048 || cfg.OSType != "l26" || cfg.BIOS != "ovmf" {
+			t.Fatalf("unexpected memory/OS fields: %+v", cfg)
+		}
+		if cfg.Machine != "q35" || cfg.BootOrder != "order=scsi0;net0" || !cfg.OnBoot || !cfg.AgentEnabled {
+			t.Fatalf("unexpected boot/agent fields: %+v", cfg)
+		}
+		if cfg.Description != "Primary Ubuntu application VM" || len(cfg.Tags) != 2 || cfg.Tags[0] != "prod" || cfg.Tags[1] != "web" {
+			t.Fatalf("unexpected description/tags: %+v", cfg)
+		}
+
+		if len(cfg.Disks) != 2 {
+			t.Fatalf("len(Disks) = %d, want 2: %+v", len(cfg.Disks), cfg.Disks)
+		}
+		if cfg.Disks[0].ID != "efidisk0" || cfg.Disks[0].Storage != "local-lvm" || cfg.Disks[0].Size != "4M" {
+			t.Fatalf("Disks[0] = %+v, want efidisk0", cfg.Disks[0])
+		}
+		if cfg.Disks[1].ID != "scsi0" || cfg.Disks[1].Spec != "local-lvm:vm-100-disk-0" || cfg.Disks[1].Size != "32G" {
+			t.Fatalf("Disks[1] = %+v, want scsi0", cfg.Disks[1])
+		}
+
+		if len(cfg.NICs) != 2 {
+			t.Fatalf("len(NICs) = %d, want 2: %+v", len(cfg.NICs), cfg.NICs)
+		}
+		if cfg.NICs[0].ID != "net0" || cfg.NICs[0].Model != "virtio" || cfg.NICs[0].MAC != "BC:24:11:12:34:56" ||
+			cfg.NICs[0].Bridge != "vmbr0" || cfg.NICs[0].VLAN != "10" || !cfg.NICs[0].Firewall {
+			t.Fatalf("NICs[0] = %+v", cfg.NICs[0])
+		}
+		if cfg.NICs[1].ID != "net1" || cfg.NICs[1].Model != "e1000" || cfg.NICs[1].MAC != "BC:24:11:65:43:21" ||
+			cfg.NICs[1].Bridge != "vmbr1" || cfg.NICs[1].Firewall {
+			t.Fatalf("NICs[1] = %+v", cfg.NICs[1])
+		}
+
+		marshaled, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatalf("json.Marshal(GuestConfig) error: %v", err)
+		}
+		s := string(marshaled)
+		for _, forbidden := range []string{"cipassword", "super-secret-cloudinit-pw", "sshkeys", "ssh-ed25519"} {
+			if strings.Contains(s, forbidden) {
+				t.Fatalf("GuestConfig JSON leaked sensitive data %q: %s", forbidden, s)
+			}
+		}
+	})
+
+	t.Run("GuestConfig LXC parses numeric strings and sorts rootfs before mp0", func(t *testing.T) {
+		cfg, err := c.GuestConfig(ctx, "pve", GuestLXC, 200)
+		if err != nil {
+			t.Fatalf("GuestConfig(lxc) error: %v", err)
+		}
+		if cfg.Name != "pihole" || cfg.Cores != 2 || cfg.MemoryMB != 1024 || cfg.SwapMB != 512 {
+			t.Fatalf("unexpected LXC compute fields: %+v", cfg)
+		}
+		if cfg.OSType != "debian" || cfg.Arch != "amd64" || !cfg.Unprivileged || cfg.Features != "nesting=1,keyctl=1" || !cfg.OnBoot {
+			t.Fatalf("unexpected LXC OS/feature fields: %+v", cfg)
+		}
+		if len(cfg.Disks) != 2 || cfg.Disks[0].ID != "rootfs" || cfg.Disks[0].MountPoint != "/" ||
+			cfg.Disks[1].ID != "mp0" || cfg.Disks[1].MountPoint != "/data" || cfg.Disks[1].Size != "20G" {
+			t.Fatalf("unexpected LXC disks: %+v", cfg.Disks)
+		}
+		if len(cfg.NICs) != 2 || cfg.NICs[0].ID != "net0" || cfg.NICs[0].Name != "eth0" ||
+			cfg.NICs[0].MAC != "BC:24:11:AA:BB:CC" || cfg.NICs[0].IP != "192.168.1.50/24" {
+			t.Fatalf("unexpected LXC NICs[0]: %+v", cfg.NICs)
+		}
+		if cfg.NICs[1].ID != "net1" || cfg.NICs[1].Name != "eth1" || cfg.NICs[1].IP != "dhcp" {
+			t.Fatalf("unexpected LXC NICs[1]: %+v", cfg.NICs)
+		}
+	})
+
+	t.Run("ParseGuestConfig deterministic disk and NIC ordering", func(t *testing.T) {
+		cfg := ParseGuestConfig(GuestQEMU, map[string]any{
+			"mp1":       "local:100/mp1.raw,mp=/b",
+			"ide0":      "none,media=cdrom",
+			"sata0":     "local:100/sata.raw",
+			"virtio0":   "local:100/virtio.raw",
+			"scsi10":    "local:100/scsi10.raw",
+			"scsi2":     "local:100/scsi2.raw",
+			"tpmstate0": "local:100/tpm.raw",
+			"efidisk0":  "local:100/efi.raw",
+			"rootfs":    "local:100/root.raw",
+			"net10":     "virtio=BC:24:11:00:00:10,bridge=vmbr0",
+			"net2":      "virtio=BC:24:11:00:00:02,bridge=vmbr0",
+			"net0":      "virtio=BC:24:11:00:00:00,bridge=vmbr0",
+			"agent":     1,
+		})
+		if !cfg.AgentEnabled {
+			t.Fatalf("expected AgentEnabled=true for integer 1")
+		}
+		wantDisks := []string{"rootfs", "efidisk0", "tpmstate0", "scsi2", "scsi10", "virtio0", "sata0", "ide0", "mp1"}
+		if len(cfg.Disks) != len(wantDisks) {
+			t.Fatalf("len(Disks) = %d, want %d", len(cfg.Disks), len(wantDisks))
+		}
+		for i, id := range wantDisks {
+			if cfg.Disks[i].ID != id {
+				t.Fatalf("Disks[%d].ID = %q, want %q", i, cfg.Disks[i].ID, id)
+			}
+		}
+		wantNICs := []string{"net0", "net2", "net10"}
+		if len(cfg.NICs) != len(wantNICs) {
+			t.Fatalf("len(NICs) = %d, want %d", len(cfg.NICs), len(wantNICs))
+		}
+		for i, id := range wantNICs {
+			if cfg.NICs[i].ID != id {
+				t.Fatalf("NICs[%d].ID = %q, want %q", i, cfg.NICs[i].ID, id)
+			}
+		}
+	})
+
+	t.Run("GuestRRDData preserves null gaps", func(t *testing.T) {
+		points, err := c.GuestRRDData(ctx, "pve", GuestQEMU, 100, TimeframeHour)
+		if err != nil {
+			t.Fatalf("GuestRRDData() error: %v", err)
+		}
+		if len(points) != 5 {
+			t.Fatalf("len(points) = %d, want 5", len(points))
+		}
+		if points[0].CPU == nil || *points[0].CPU != 0.082 || points[0].MaxMem == nil || *points[0].MaxMem != 4294967296 {
+			t.Fatalf("unexpected points[0]: %+v", points[0])
+		}
+		gap := points[2]
+		if gap.Time != 1733900120 {
+			t.Fatalf("gap.Time = %d, want 1733900120", gap.Time)
+		}
+		if gap.CPU != nil || gap.MaxCPU != nil || gap.Mem != nil || gap.MaxMem != nil ||
+			gap.NetIn != nil || gap.NetOut != nil || gap.DiskRead != nil || gap.DiskWrite != nil {
+			t.Fatalf("expected all metric pointers nil on gap point, got %+v", gap)
+		}
+	})
+
+	t.Run("QEMUAgentInterfaces filters loopback and marks link-local", func(t *testing.T) {
+		ifaces, err := c.QEMUAgentInterfaces(ctx, "pve", 100)
+		if err != nil {
+			t.Fatalf("QEMUAgentInterfaces() error: %v", err)
+		}
+		if len(ifaces) != 1 {
+			t.Fatalf("len(ifaces) = %d, want 1 (lo filtered): %+v", len(ifaces), ifaces)
+		}
+		eth0 := ifaces[0]
+		if eth0.Name != "eth0" || eth0.MAC != "bc:24:11:12:34:56" || len(eth0.IPs) != 3 {
+			t.Fatalf("unexpected eth0: %+v", eth0)
+		}
+		if eth0.IPs[0] != (IPAddress{Address: "192.168.1.42", Family: "ipv4", Prefix: 24, LinkLocal: false}) {
+			t.Fatalf("IPs[0] = %+v", eth0.IPs[0])
+		}
+		if eth0.IPs[1] != (IPAddress{Address: "2001:db8:1::42", Family: "ipv6", Prefix: 64, LinkLocal: false}) {
+			t.Fatalf("IPs[1] = %+v", eth0.IPs[1])
+		}
+		if eth0.IPs[2] != (IPAddress{Address: "fe80::be24:11ff:fe12:3456", Family: "ipv6", Prefix: 64, LinkLocal: true}) {
+			t.Fatalf("IPs[2] = %+v", eth0.IPs[2])
+		}
+	})
+
+	t.Run("LXCInterfaces deduplicates ip-addresses and inet/inet6 and filters loopback", func(t *testing.T) {
+		ifaces, err := c.LXCInterfaces(ctx, "pve", 200)
+		if err != nil {
+			t.Fatalf("LXCInterfaces() error: %v", err)
+		}
+		if len(ifaces) != 1 {
+			t.Fatalf("len(ifaces) = %d, want 1 (lo filtered): %+v", len(ifaces), ifaces)
+		}
+		eth0 := ifaces[0]
+		if eth0.Name != "eth0" || eth0.MAC != "bc:24:11:aa:bb:cc" || len(eth0.IPs) != 4 {
+			t.Fatalf("unexpected eth0 (expected 4 deduplicated IPs): %+v", eth0)
+		}
+		want := []IPAddress{
+			{Address: "192.168.1.50", Family: "ipv4", Prefix: 24, LinkLocal: false},
+			{Address: "2001:db8:1::50", Family: "ipv6", Prefix: 64, LinkLocal: false},
+			{Address: "fe80::be24:11ff:feaa:bbcc", Family: "ipv6", Prefix: 64, LinkLocal: true},
+			{Address: "2001:db8:1::51", Family: "ipv6", Prefix: 64, LinkLocal: false},
+		}
+		for i, w := range want {
+			if eth0.IPs[i] != w {
+				t.Fatalf("eth0.IPs[%d] = %+v, want %+v", i, eth0.IPs[i], w)
+			}
+		}
+	})
+
+	t.Run("invalid inputs fail before HTTP request", func(t *testing.T) {
+		var hits atomic.Int32
+		rejectSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+		}))
+		defer rejectSrv.Close()
+		rc := newPinnedTestClient(t, rejectSrv, true)
+
+		if _, err := rc.GuestConfig(ctx, "../pve", GuestQEMU, 100); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("GuestConfig bad node = %v, want ErrInvalidInput", err)
+		}
+		if _, err := rc.GuestConfig(ctx, "pve", GuestType("bad"), 100); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("GuestConfig bad type = %v, want ErrInvalidInput", err)
+		}
+		if _, err := rc.GuestConfig(ctx, "pve", GuestQEMU, 10); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("GuestConfig bad vmid = %v, want ErrInvalidInput", err)
+		}
+		if _, err := rc.GuestRRDData(ctx, "pve", GuestQEMU, 100, RRDTimeframe("week")); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("GuestRRDData bad timeframe = %v, want ErrInvalidInput", err)
+		}
+		if _, err := rc.GuestRRDData(ctx, "pve", GuestQEMU, 100, RRDTimeframe("")); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("GuestRRDData empty timeframe = %v, want ErrInvalidInput", err)
+		}
+		if _, err := rc.QEMUAgentInterfaces(ctx, "bad/node", 100); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("QEMUAgentInterfaces bad node = %v, want ErrInvalidInput", err)
+		}
+		if _, err := rc.QEMUAgentInterfaces(ctx, "pve", 0); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("QEMUAgentInterfaces bad vmid = %v, want ErrInvalidInput", err)
+		}
+		if _, err := rc.LXCInterfaces(ctx, "bad/node", 200); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("LXCInterfaces bad node = %v, want ErrInvalidInput", err)
+		}
+		if _, err := rc.LXCInterfaces(ctx, "pve", 1); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("LXCInterfaces bad vmid = %v, want ErrInvalidInput", err)
+		}
+		if got := hits.Load(); got != 0 {
+			t.Fatalf("invalid inputs triggered %d HTTP requests, want 0", got)
 		}
 	})
 }

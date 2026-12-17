@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 )
@@ -336,5 +337,347 @@ func TestMockPVEInvalidTransitionAndReboot(t *testing.T) {
 	code, _ = doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/lxc/200/status/current", authHeader, &lxcEnv)
 	if code != http.StatusOK || lxcEnv.Data.Status != "running" {
 		t.Fatalf("lxc/200 after reboot = %+v (code=%d)", lxcEnv.Data, code)
+	}
+}
+
+func waitForTaskDone(t *testing.T, client *http.Client, baseURL, authHeader, upid string) taskStatus {
+	t.Helper()
+	statusURL := baseURL + "/api2/json/nodes/pve/tasks/" + url.PathEscape(upid) + "/status"
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		var env struct {
+			Data taskStatus `json:"data"`
+		}
+		code, _ := doJSONRequest(t, client, http.MethodGet, statusURL, authHeader, &env)
+		if code != http.StatusOK {
+			t.Fatalf("task status code = %d, want 200", code)
+		}
+		if env.Data.Status == "stopped" {
+			return env.Data
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for task %s", upid)
+	return taskStatus{}
+}
+
+func TestMockPVEM4EndpointsAuthRequired(t *testing.T) {
+	srv, client, _ := setupTestServer(t, 10*time.Millisecond)
+
+	paths := []string{
+		"/api2/json/nodes/pve/qemu/100/config",
+		"/api2/json/nodes/pve/qemu/100/rrddata?timeframe=hour",
+		"/api2/json/nodes/pve/qemu/100/agent/network-get-interfaces",
+		"/api2/json/nodes/pve/lxc/200/interfaces",
+	}
+
+	for _, path := range paths {
+		for _, badAuth := range []string{"", "PVEAPIToken=" + mockPrincipal + "=wrong"} {
+			code, body := doJSONRequest(t, client, http.MethodGet, srv.URL+path, badAuth, nil)
+			if code != http.StatusUnauthorized {
+				t.Fatalf("GET %s auth=%q status = %d, want 401; body=%s", path, badAuth, code, string(body))
+			}
+			var errEnv apiErrorEnvelope
+			if err := json.Unmarshal(body, &errEnv); err != nil {
+				t.Fatalf("GET %s unmarshal 401 error: %v", path, err)
+			}
+			if errEnv.Error == "" {
+				t.Fatalf("GET %s expected non-empty error field in 401 response, got %s", path, string(body))
+			}
+		}
+	}
+}
+
+func TestMockPVEGuestConfig(t *testing.T) {
+	srv, client, authHeader := setupTestServer(t, 10*time.Millisecond)
+
+	// QEMU 100 (ubuntu-app)
+	var qemu100Env struct {
+		Data map[string]any `json:"data"`
+	}
+	code, _ := doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/qemu/100/config", authHeader, &qemu100Env)
+	if code != http.StatusOK {
+		t.Fatalf("qemu/100 config status = %d, want 200", code)
+	}
+	for _, key := range []string{"name", "description", "ostype", "bios", "scsi0", "efidisk0", "net0", "agent", "cores", "memory"} {
+		if _, ok := qemu100Env.Data[key]; !ok {
+			t.Fatalf("qemu/100 config missing key %q: %+v", key, qemu100Env.Data)
+		}
+	}
+	if qemu100Env.Data["name"] != "ubuntu-app" || qemu100Env.Data["bios"] != "ovmf" || qemu100Env.Data["agent"] != "1" {
+		t.Fatalf("unexpected qemu/100 config fields: %+v", qemu100Env.Data)
+	}
+
+	// QEMU 101 (debian-dev, agent=0)
+	var qemu101Env struct {
+		Data map[string]any `json:"data"`
+	}
+	code, _ = doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/qemu/101/config", authHeader, &qemu101Env)
+	if code != http.StatusOK {
+		t.Fatalf("qemu/101 config status = %d, want 200", code)
+	}
+	if qemu101Env.Data["agent"] != "0" || qemu101Env.Data["bios"] != "seabios" {
+		t.Fatalf("unexpected qemu/101 config fields: %+v", qemu101Env.Data)
+	}
+
+	// LXC 200 (pihole, running, static IP + mp0)
+	var lxc200Env struct {
+		Data map[string]any `json:"data"`
+	}
+	code, _ = doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/lxc/200/config", authHeader, &lxc200Env)
+	if code != http.StatusOK {
+		t.Fatalf("lxc/200 config status = %d, want 200", code)
+	}
+	for _, key := range []string{"hostname", "rootfs", "mp0", "net0", "unprivileged", "ostype", "arch", "swap"} {
+		if _, ok := lxc200Env.Data[key]; !ok {
+			t.Fatalf("lxc/200 config missing key %q: %+v", key, lxc200Env.Data)
+		}
+	}
+	if lxc200Env.Data["hostname"] != "pihole" || lxc200Env.Data["ostype"] != "debian" || lxc200Env.Data["arch"] != "amd64" {
+		t.Fatalf("unexpected lxc/200 config fields: %+v", lxc200Env.Data)
+	}
+
+	// LXC 201 (caddy-proxy, DHCP) and LXC 202 (backup-worker, stopped, static IP)
+	var lxc201Env, lxc202Env struct {
+		Data map[string]any `json:"data"`
+	}
+	code, _ = doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/lxc/201/config", authHeader, &lxc201Env)
+	if code != http.StatusOK {
+		t.Fatalf("lxc/201 config status = %d, want 200", code)
+	}
+	if net0, _ := lxc201Env.Data["net0"].(string); !strings.Contains(net0, "ip=dhcp") {
+		t.Fatalf("lxc/201 net0 = %q, want ip=dhcp", net0)
+	}
+
+	code, _ = doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/lxc/202/config", authHeader, &lxc202Env)
+	if code != http.StatusOK {
+		t.Fatalf("lxc/202 config status = %d, want 200", code)
+	}
+	if net0, _ := lxc202Env.Data["net0"].(string); !strings.Contains(net0, "ip=10.10.10.202/24") {
+		t.Fatalf("lxc/202 net0 = %q, want static IP", net0)
+	}
+
+	// 404 on unknown guest and unknown node; 400 on invalid VMID.
+	for _, target := range []string{
+		"/api2/json/nodes/pve/qemu/999/config",
+		"/api2/json/nodes/pve/lxc/999/config",
+		"/api2/json/nodes/other/qemu/100/config",
+	} {
+		code, _ = doJSONRequest(t, client, http.MethodGet, srv.URL+target, authHeader, nil)
+		if code != http.StatusNotFound {
+			t.Fatalf("GET %s status = %d, want 404", target, code)
+		}
+	}
+	code, _ = doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/qemu/99/config", authHeader, nil)
+	if code != http.StatusBadRequest {
+		t.Fatalf("invalid vmid status = %d, want 400", code)
+	}
+}
+
+func TestMockPVERRDData(t *testing.T) {
+	srv, client, authHeader := setupTestServer(t, 10*time.Millisecond)
+
+	// Default timeframe (hour) and explicit hour.
+	var hourEnv1, hourEnv2 struct {
+		Data []rrdPoint `json:"data"`
+	}
+	code, _ := doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/qemu/100/rrddata", authHeader, &hourEnv1)
+	if code != http.StatusOK {
+		t.Fatalf("default rrddata status = %d, want 200", code)
+	}
+	code, _ = doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/qemu/100/rrddata?timeframe=hour", authHeader, &hourEnv2)
+	if code != http.StatusOK {
+		t.Fatalf("hour rrddata status = %d, want 200", code)
+	}
+	if len(hourEnv1.Data) != 60 || len(hourEnv2.Data) != 60 {
+		t.Fatalf("hour rrddata point counts = %d, %d, want 60", len(hourEnv1.Data), len(hourEnv2.Data))
+	}
+
+	nonNullCount := 0
+	nullCount := 0
+	for i, pt := range hourEnv2.Data {
+		if i > 0 && pt.Time-hourEnv2.Data[i-1].Time != 60 {
+			t.Fatalf("hour rrddata step at %d = %d, want 60", i, pt.Time-hourEnv2.Data[i-1].Time)
+		}
+		if pt.CPU == nil {
+			nullCount++
+			if pt.Mem != nil {
+				t.Fatalf("expected nil mem on gap point %d", i)
+			}
+			continue
+		}
+		nonNullCount++
+		if *pt.CPU < 0 || *pt.CPU > 1 || *pt.Mem < 0 || *pt.NetIn < 0 || *pt.NetOut < 0 || *pt.DiskRead < 0 || *pt.DiskWrite < 0 {
+			t.Fatalf("invalid negative/out-of-range metric at %d: %+v", i, pt)
+		}
+		// Verify deterministic metric calculation between calls.
+		if hourEnv1.Data[i].CPU != nil && *pt.CPU != *hourEnv1.Data[i].CPU {
+			t.Fatalf("non-deterministic CPU at %d: %v vs %v", i, *pt.CPU, *hourEnv1.Data[i].CPU)
+		}
+	}
+	if nonNullCount == 0 || nullCount == 0 {
+		t.Fatalf("expected both non-null and null gap points for hour rrddata; nonNull=%d null=%d", nonNullCount, nullCount)
+	}
+
+	// Day timeframe on LXC 200.
+	var dayEnv struct {
+		Data []rrdPoint `json:"data"`
+	}
+	code, _ = doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/lxc/200/rrddata?timeframe=day", authHeader, &dayEnv)
+	if code != http.StatusOK {
+		t.Fatalf("day rrddata status = %d, want 200", code)
+	}
+	if len(dayEnv.Data) != 70 {
+		t.Fatalf("day rrddata point count = %d, want 70", len(dayEnv.Data))
+	}
+	for i := 1; i < len(dayEnv.Data); i++ {
+		if dayEnv.Data[i].Time-dayEnv.Data[i-1].Time != 1200 {
+			t.Fatalf("day rrddata step at %d = %d, want 1200", i, dayEnv.Data[i].Time-dayEnv.Data[i-1].Time)
+		}
+	}
+
+	// Stopped guest (lxc/202) should have null trailing points.
+	var stoppedEnv struct {
+		Data []rrdPoint `json:"data"`
+	}
+	code, _ = doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/lxc/202/rrddata?timeframe=hour", authHeader, &stoppedEnv)
+	if code != http.StatusOK {
+		t.Fatalf("stopped rrddata status = %d, want 200", code)
+	}
+	last := stoppedEnv.Data[len(stoppedEnv.Data)-1]
+	if last.CPU != nil || last.Mem != nil {
+		t.Fatalf("expected stopped guest trailing rrd point to be null, got %+v", last)
+	}
+
+	// Invalid timeframe -> 400.
+	code, body := doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/qemu/100/rrddata?timeframe=week", authHeader, nil)
+	if code != http.StatusBadRequest {
+		t.Fatalf("invalid timeframe status = %d, want 400; body=%s", code, string(body))
+	}
+
+	// Unknown guest -> 404.
+	code, _ = doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/qemu/999/rrddata?timeframe=hour", authHeader, nil)
+	if code != http.StatusNotFound {
+		t.Fatalf("unknown guest rrddata status = %d, want 404", code)
+	}
+}
+
+func TestMockPVEQEMUAgentInterfaces(t *testing.T) {
+	srv, client, authHeader := setupTestServer(t, 10*time.Millisecond)
+
+	// Running QEMU VM 100 with agent=1 returns lo + eth0 (IPv4 + global IPv6).
+	var env struct {
+		Data qemuAgentNetworkResult `json:"data"`
+	}
+	code, _ := doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/qemu/100/agent/network-get-interfaces", authHeader, &env)
+	if code != http.StatusOK {
+		t.Fatalf("qemu/100 agent interfaces status = %d, want 200", code)
+	}
+	if len(env.Data.Result) != 2 {
+		t.Fatalf("len(result) = %d, want 2", len(env.Data.Result))
+	}
+	if env.Data.Result[0].Name != "lo" || env.Data.Result[1].Name != "eth0" {
+		t.Fatalf("unexpected interface names: %+v", env.Data.Result)
+	}
+	var hasIPv4, hasGlobalIPv6 bool
+	for _, ip := range env.Data.Result[1].IPAddresses {
+		if ip.IPAddressType == "ipv4" && ip.IPAddress == "10.10.10.100" {
+			hasIPv4 = true
+		}
+		if ip.IPAddressType == "ipv6" && ip.IPAddress == "2001:db8:10::100" {
+			hasGlobalIPv6 = true
+		}
+	}
+	if !hasIPv4 || !hasGlobalIPv6 {
+		t.Fatalf("qemu/100 eth0 missing expected IPv4/global IPv6: %+v", env.Data.Result[1].IPAddresses)
+	}
+
+	// Stopped QEMU VM 101 (agent=0) -> 500.
+	code, body := doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/qemu/101/agent/network-get-interfaces", authHeader, nil)
+	if code != http.StatusInternalServerError {
+		t.Fatalf("stopped qemu/101 agent status = %d, want 500; body=%s", code, string(body))
+	}
+	var errEnv apiErrorEnvelope
+	if err := json.Unmarshal(body, &errEnv); err != nil {
+		t.Fatalf("unmarshal 500 error: %v", err)
+	}
+	if errEnv.Error != "QEMU guest agent is not running" {
+		t.Fatalf("error = %q, want %q", errEnv.Error, "QEMU guest agent is not running")
+	}
+
+	// Start qemu/101 -> still returns 500 because agent=0.
+	var upidEnv struct {
+		Data string `json:"data"`
+	}
+	code, _ = doJSONRequest(t, client, http.MethodPost, srv.URL+"/api2/json/nodes/pve/qemu/101/status/start", authHeader, &upidEnv)
+	if code != http.StatusOK {
+		t.Fatalf("start qemu/101 status = %d, want 200", code)
+	}
+	if st := waitForTaskDone(t, client, srv.URL, authHeader, upidEnv.Data); st.ExitStatus != "OK" {
+		t.Fatalf("start qemu/101 exitstatus = %q", st.ExitStatus)
+	}
+	code, _ = doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/qemu/101/agent/network-get-interfaces", authHeader, nil)
+	if code != http.StatusInternalServerError {
+		t.Fatalf("running qemu/101 (agent=0) status = %d, want 500", code)
+	}
+
+	// Stop qemu/100 (agent=1) -> returns 500 while stopped.
+	code, _ = doJSONRequest(t, client, http.MethodPost, srv.URL+"/api2/json/nodes/pve/qemu/100/status/stop", authHeader, &upidEnv)
+	if code != http.StatusOK {
+		t.Fatalf("stop qemu/100 status = %d, want 200", code)
+	}
+	if st := waitForTaskDone(t, client, srv.URL, authHeader, upidEnv.Data); st.ExitStatus != "OK" {
+		t.Fatalf("stop qemu/100 exitstatus = %q", st.ExitStatus)
+	}
+	code, _ = doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/qemu/100/agent/network-get-interfaces", authHeader, nil)
+	if code != http.StatusInternalServerError {
+		t.Fatalf("stopped qemu/100 (agent=1) status = %d, want 500", code)
+	}
+
+	// Unknown VM -> 404.
+	code, _ = doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/qemu/999/agent/network-get-interfaces", authHeader, nil)
+	if code != http.StatusNotFound {
+		t.Fatalf("unknown qemu/999 agent status = %d, want 404", code)
+	}
+}
+
+func TestMockPVELXCInterfaces(t *testing.T) {
+	srv, client, authHeader := setupTestServer(t, 10*time.Millisecond)
+
+	// Running LXC 200 -> lo + eth0 with hwaddr, inet, inet6, ip-addresses.
+	var runEnv struct {
+		Data []lxcInterface `json:"data"`
+	}
+	code, _ := doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/lxc/200/interfaces", authHeader, &runEnv)
+	if code != http.StatusOK {
+		t.Fatalf("lxc/200 interfaces status = %d, want 200", code)
+	}
+	if len(runEnv.Data) != 2 {
+		t.Fatalf("len(lxc/200 interfaces) = %d, want 2", len(runEnv.Data))
+	}
+	eth0 := runEnv.Data[1]
+	if eth0.Name != "eth0" || eth0.HWAddr == "" || eth0.Inet != "10.10.10.53/24" || eth0.Inet6 != "2001:db8:10::53/64" || len(eth0.IPAddresses) != 2 {
+		t.Fatalf("unexpected lxc/200 eth0: %+v", eth0)
+	}
+
+	// Stopped LXC 202 -> empty JSON array [] (not null).
+	var stoppedEnv struct {
+		Data []lxcInterface `json:"data"`
+	}
+	code, body := doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/lxc/202/interfaces", authHeader, &stoppedEnv)
+	if code != http.StatusOK {
+		t.Fatalf("lxc/202 interfaces status = %d, want 200", code)
+	}
+	if string(body) != `{"data":[]}` {
+		t.Fatalf("lxc/202 interfaces body = %s, want {\"data\":[]}", string(body))
+	}
+	if len(stoppedEnv.Data) != 0 {
+		t.Fatalf("len(lxc/202 interfaces) = %d, want 0", len(stoppedEnv.Data))
+	}
+
+	// Unknown LXC -> 404.
+	code, _ = doJSONRequest(t, client, http.MethodGet, srv.URL+"/api2/json/nodes/pve/lxc/999/interfaces", authHeader, nil)
+	if code != http.StatusNotFound {
+		t.Fatalf("unknown lxc/999 interfaces status = %d, want 404", code)
 	}
 }

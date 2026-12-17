@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"path"
 	"slices"
@@ -44,12 +45,18 @@ type EventsProvider interface {
 	Subscribe() (<-chan events.Snapshot, func())
 }
 
-// ProxmoxController executes power control and task inspection calls against Proxmox VE.
+// ProxmoxController executes power control, guest inspection, and task calls against Proxmox VE.
 type ProxmoxController interface {
+	BaseURL() string
 	PowerAction(ctx context.Context, node string, guestType proxmox.GuestType, vmid int, action proxmox.PowerAction) (string, error)
 	ClusterTasks(ctx context.Context) ([]proxmox.ClusterTask, error)
 	TaskStatus(ctx context.Context, node, upid string) (proxmox.TaskStatus, error)
 	TaskLog(ctx context.Context, node, upid string, start, limit int) ([]proxmox.TaskLogEntry, error)
+	GuestStatus(ctx context.Context, node string, guestType proxmox.GuestType, vmid int) (proxmox.GuestStatus, error)
+	GuestConfig(ctx context.Context, node string, guestType proxmox.GuestType, vmid int) (proxmox.GuestConfig, error)
+	GuestRRDData(ctx context.Context, node string, guestType proxmox.GuestType, vmid int, timeframe proxmox.RRDTimeframe) ([]proxmox.RRDPoint, error)
+	QEMUAgentInterfaces(ctx context.Context, node string, vmid int) ([]proxmox.NetworkInterface, error)
+	LXCInterfaces(ctx context.Context, node string, vmid int) ([]proxmox.NetworkInterface, error)
 }
 
 // TaskTracker is optionally implemented by an EventsProvider to track transient power transitions.
@@ -124,6 +131,80 @@ type taskLogResponse struct {
 	Lines []proxmox.TaskLogEntry `json:"lines"`
 }
 
+type guestDetailStatusResponse struct {
+	VMID     int      `json:"vmid"`
+	Name     string   `json:"name"`
+	Status   string   `json:"status"`
+	CPU      float64  `json:"cpu"`
+	CPUs     int      `json:"cpus"`
+	Mem      int64    `json:"mem"`
+	MaxMem   int64    `json:"max_mem"`
+	Disk     int64    `json:"disk"`
+	MaxDisk  int64    `json:"max_disk"`
+	Uptime   int64    `json:"uptime"`
+	PID      int      `json:"pid"`
+	Lock     string   `json:"lock"`
+	Tags     []string `json:"tags"`
+	Template bool     `json:"template"`
+	Agent    bool     `json:"agent"`
+	NetIn    int64    `json:"net_in"`
+	NetOut   int64    `json:"net_out"`
+}
+
+type guestNICResponse struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Bridge   string `json:"bridge"`
+	Model    string `json:"model"`
+	MAC      string `json:"mac"`
+	IP       string `json:"ip"`
+	IP6      string `json:"ip6"`
+	VLAN     int    `json:"vlan"`
+	Firewall bool   `json:"firewall"`
+	Raw      string `json:"raw"`
+}
+
+type guestConfigResponse struct {
+	Name         string             `json:"name"`
+	Cores        int                `json:"cores"`
+	Sockets      int                `json:"sockets"`
+	CPUType      string             `json:"cpu_type"`
+	MemoryMB     int64              `json:"memory_mb"`
+	SwapMB       int64              `json:"swap_mb"`
+	BalloonMB    int64              `json:"balloon_mb"`
+	OSType       string             `json:"os_type"`
+	Arch         string             `json:"arch"`
+	BIOS         string             `json:"bios"`
+	Machine      string             `json:"machine"`
+	BootOrder    string             `json:"boot_order"`
+	OnBoot       bool               `json:"on_boot"`
+	AgentEnabled bool               `json:"agent_enabled"`
+	Unprivileged bool               `json:"unprivileged"`
+	Features     []string           `json:"features"`
+	Description  string             `json:"description"`
+	Tags         []string           `json:"tags"`
+	Template     bool               `json:"template"`
+	Disks        []proxmox.DiskSpec `json:"disks"`
+	NICs         []guestNICResponse `json:"nics"`
+}
+
+type guestDetailResponse struct {
+	Node       string                     `json:"node"`
+	Type       string                     `json:"type"`
+	VMID       int                        `json:"vmid"`
+	Status     guestDetailStatusResponse  `json:"status"`
+	Config     guestConfigResponse        `json:"config"`
+	Interfaces []proxmox.NetworkInterface `json:"interfaces"`
+	IPStatus   string                     `json:"ip_status"`
+	IPHint     string                     `json:"ip_hint"`
+	ProxmoxURL string                     `json:"proxmox_url,omitempty"`
+}
+
+type guestRRDResponse struct {
+	Timeframe string             `json:"timeframe"`
+	Points    []proxmox.RRDPoint `json:"points"`
+}
+
 type statusResponseWriter struct {
 	http.ResponseWriter
 	status      int
@@ -192,6 +273,8 @@ func newRouterWithKeepalive(
 	r.Get("/api/resources", resourcesHandler(provider))
 	r.Get("/api/events", eventsHandler(provider, keepaliveInterval))
 	r.Post("/api/nodes/{node}/{type}/{vmid}/power", powerActionHandler(controller, tracker, readOnly, logger))
+	r.Get("/api/nodes/{node}/{type}/{vmid}/detail", guestDetailHandler(controller))
+	r.Get("/api/nodes/{node}/{type}/{vmid}/rrddata", guestRRDHandler(controller))
 	r.Post("/api/bulk/power", bulkPowerHandler(controller, tracker, readOnly, logger))
 	r.Get("/api/tasks", tasksHandler(controller))
 	r.Get("/api/nodes/{node}/tasks/{upid}/status", taskStatusHandler(controller))
@@ -564,6 +647,26 @@ func bulkPowerHandler(
 func tasksHandler(controller ProxmoxController) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
+
+		q := r.URL.Query()
+		nodeFilter := q.Get("node")
+		if nodeFilter != "" {
+			if err := proxmox.ValidateNode(nodeFilter); err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
+
+		var vmidFilter string
+		if rawVMID := q.Get("vmid"); rawVMID != "" {
+			vmid, err := proxmox.ParseVMID(rawVMID)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			vmidFilter = strconv.Itoa(vmid)
+		}
+
 		if controller == nil {
 			writeJSON(w, http.StatusOK, tasksResponse{Tasks: []TaskItem{}})
 			return
@@ -572,12 +675,18 @@ func tasksHandler(controller ProxmoxController) http.HandlerFunc {
 		tasks, err := controller.ClusterTasks(r.Context())
 		if err != nil {
 			status, safeMsg := mapProxmoxError(err)
-			writeJSON(w, status, errorResponse{Error: safeMsg})
+			writeError(w, status, safeMsg)
 			return
 		}
 
 		items := make([]TaskItem, 0, len(tasks))
 		for _, t := range tasks {
+			if nodeFilter != "" && t.Node != nodeFilter {
+				continue
+			}
+			if vmidFilter != "" && t.ID != vmidFilter {
+				continue
+			}
 			status := "stopped"
 			exitStatus := t.Status
 			if t.EndTime == 0 && strings.TrimSpace(t.Status) == "" {
@@ -610,6 +719,416 @@ func tasksHandler(controller ProxmoxController) http.HandlerFunc {
 
 		writeJSON(w, http.StatusOK, tasksResponse{Tasks: items})
 	}
+}
+
+func guestDetailHandler(controller ProxmoxController) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		node, guestType, vmid, errMsg := validateGuestPathParams(r)
+		if errMsg != "" {
+			writeError(w, http.StatusBadRequest, errMsg)
+			return
+		}
+		if controller == nil {
+			writeError(w, http.StatusServiceUnavailable, "Proxmox connection not configured")
+			return
+		}
+
+		var (
+			st     proxmox.GuestStatus
+			cfg    proxmox.GuestConfig
+			stErr  error
+			cfgErr error
+			wg     sync.WaitGroup
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			st, stErr = controller.GuestStatus(r.Context(), node, guestType, vmid)
+		}()
+		go func() {
+			defer wg.Done()
+			cfg, cfgErr = controller.GuestConfig(r.Context(), node, guestType, vmid)
+		}()
+		wg.Wait()
+
+		if stErr != nil {
+			status, safeMsg := mapProxmoxError(stErr)
+			writeError(w, status, safeMsg)
+			return
+		}
+		if cfgErr != nil {
+			status, safeMsg := mapProxmoxError(cfgErr)
+			writeError(w, status, safeMsg)
+			return
+		}
+
+		statusStr := normalizeGuestDetailStatus(st.Status)
+		interfaces, ipStatus, ipHint := resolveGuestInterfaces(r.Context(), controller, node, guestType, vmid, statusStr, cfg.NICs)
+
+		vmidVal := st.VMID
+		if vmidVal == 0 {
+			vmidVal = vmid
+		}
+
+		var proxmoxURL string
+		if base := proxmox.SanitizeOriginURL(controller.BaseURL()); base != "" {
+			proxmoxURL = base + "/#v1:0:=" + url.QueryEscape(string(guestType)+"/"+strconv.Itoa(vmid))
+		}
+
+		writeJSON(w, http.StatusOK, guestDetailResponse{
+			Node: node,
+			Type: string(guestType),
+			VMID: vmid,
+			Status: guestDetailStatusResponse{
+				VMID:     vmidVal,
+				Name:     st.Name,
+				Status:   statusStr,
+				CPU:      st.CPU,
+				CPUs:     st.CPUs,
+				Mem:      st.Mem,
+				MaxMem:   st.MaxMem,
+				Disk:     st.Disk,
+				MaxDisk:  st.MaxDisk,
+				Uptime:   st.Uptime,
+				PID:      st.PID,
+				Lock:     st.Lock,
+				Tags:     splitSemicolonTags(st.Tags),
+				Template: st.Template != 0,
+				Agent:    st.Agent != 0,
+				NetIn:    st.NetIn,
+				NetOut:   st.NetOut,
+			},
+			Config:     mapGuestConfigResponse(cfg),
+			Interfaces: interfaces,
+			IPStatus:   ipStatus,
+			IPHint:     ipHint,
+			ProxmoxURL: proxmoxURL,
+		})
+	}
+}
+
+func guestRRDHandler(controller ProxmoxController) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		node, guestType, vmid, errMsg := validateGuestPathParams(r)
+		if errMsg != "" {
+			writeError(w, http.StatusBadRequest, errMsg)
+			return
+		}
+
+		timeframe := proxmox.RRDTimeframe(strings.TrimSpace(r.URL.Query().Get("timeframe")))
+		if timeframe == "" {
+			timeframe = proxmox.TimeframeHour
+		}
+		if err := proxmox.ValidateRRDTimeframe(timeframe); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if controller == nil {
+			writeError(w, http.StatusServiceUnavailable, "Proxmox connection not configured")
+			return
+		}
+
+		points, err := controller.GuestRRDData(r.Context(), node, guestType, vmid, timeframe)
+		if err != nil {
+			status, safeMsg := mapProxmoxError(err)
+			writeError(w, status, safeMsg)
+			return
+		}
+		if points == nil {
+			points = []proxmox.RRDPoint{}
+		}
+
+		writeJSON(w, http.StatusOK, guestRRDResponse{
+			Timeframe: string(timeframe),
+			Points:    points,
+		})
+	}
+}
+
+func validateGuestPathParams(r *http.Request) (string, proxmox.GuestType, int, string) {
+	node := chi.URLParam(r, "node")
+	if err := proxmox.ValidateNode(node); err != nil {
+		return "", "", 0, err.Error()
+	}
+
+	guestType := proxmox.GuestType(chi.URLParam(r, "type"))
+	if err := proxmox.ValidateGuestType(guestType); err != nil {
+		return "", "", 0, err.Error()
+	}
+
+	vmid, err := proxmox.ParseVMID(chi.URLParam(r, "vmid"))
+	if err != nil {
+		return "", "", 0, err.Error()
+	}
+
+	return node, guestType, vmid, ""
+}
+
+func normalizeGuestDetailStatus(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "running":
+		return "running"
+	case "stopped":
+		return "stopped"
+	case "paused":
+		return "paused"
+	default:
+		return "unknown"
+	}
+}
+
+func splitSemicolonTags(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return []string{}
+	}
+	parts := strings.Split(raw, ";")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func parseFeaturesList(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return []string{}
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func mapGuestConfigResponse(cfg proxmox.GuestConfig) guestConfigResponse {
+	tags := cfg.Tags
+	if tags == nil {
+		tags = []string{}
+	}
+	disks := cfg.Disks
+	if disks == nil {
+		disks = []proxmox.DiskSpec{}
+	}
+	nics := make([]guestNICResponse, 0, len(cfg.NICs))
+	for _, nic := range cfg.NICs {
+		vlan := 0
+		if trimmedVLAN := strings.TrimSpace(nic.VLAN); trimmedVLAN != "" {
+			if parsed, err := strconv.Atoi(trimmedVLAN); err == nil && parsed >= 0 {
+				vlan = parsed
+			}
+		}
+		nics = append(nics, guestNICResponse{
+			ID:       nic.ID,
+			Name:     nic.Name,
+			Bridge:   nic.Bridge,
+			Model:    nic.Model,
+			MAC:      nic.MAC,
+			IP:       nic.IP,
+			IP6:      nic.IP6,
+			VLAN:     vlan,
+			Firewall: nic.Firewall,
+			Raw:      nic.Raw,
+		})
+	}
+
+	return guestConfigResponse{
+		Name:         cfg.Name,
+		Cores:        cfg.Cores,
+		Sockets:      cfg.Sockets,
+		CPUType:      cfg.CPUType,
+		MemoryMB:     cfg.MemoryMB,
+		SwapMB:       cfg.SwapMB,
+		BalloonMB:    cfg.BalloonMB,
+		OSType:       cfg.OSType,
+		Arch:         cfg.Arch,
+		BIOS:         cfg.BIOS,
+		Machine:      cfg.Machine,
+		BootOrder:    cfg.BootOrder,
+		OnBoot:       cfg.OnBoot,
+		AgentEnabled: cfg.AgentEnabled,
+		Unprivileged: cfg.Unprivileged,
+		Features:     parseFeaturesList(cfg.Features),
+		Description:  cfg.Description,
+		Tags:         tags,
+		Template:     cfg.Template,
+		Disks:        disks,
+		NICs:         nics,
+	}
+}
+
+func resolveGuestInterfaces(
+	ctx context.Context,
+	controller ProxmoxController,
+	node string,
+	guestType proxmox.GuestType,
+	vmid int,
+	status string,
+	cfgNICs []proxmox.NICSpec,
+) ([]proxmox.NetworkInterface, string, string) {
+	interfaces := []proxmox.NetworkInterface{}
+	var ipStatus, ipHint string
+
+	switch guestType {
+	case proxmox.GuestQEMU:
+		if status != "running" {
+			return interfaces, "stopped", "Start the VM to query IP addresses from the QEMU Guest Agent."
+		}
+		ifaces, err := controller.QEMUAgentInterfaces(ctx, node, vmid)
+		switch {
+		case err == nil:
+			interfaces = normalizeNetworkInterfaces(ifaces)
+			if len(interfaces) > 0 {
+				ipStatus = "ok"
+			} else {
+				ipStatus = "unavailable"
+				ipHint = "No non-loopback IP addresses reported by the QEMU Guest Agent."
+			}
+		case errors.Is(err, proxmox.ErrForbidden):
+			ipStatus = "permission_denied"
+			ipHint = "API token needs VM.Monitor permission to read QEMU Guest Agent interfaces."
+		default:
+			ipStatus = "agent_unavailable"
+			ipHint = "QEMU Guest Agent is not running. Enable QEMU Guest Agent in Proxmox VM Options and install qemu-guest-agent inside the guest OS."
+		}
+		return interfaces, ipStatus, ipHint
+
+	case proxmox.GuestLXC:
+		if status == "running" {
+			ifaces, err := controller.LXCInterfaces(ctx, node, vmid)
+			switch {
+			case err == nil && len(ifaces) > 0:
+				return normalizeNetworkInterfaces(ifaces), "ok", ""
+			case errors.Is(err, proxmox.ErrForbidden):
+				return interfaces, "permission_denied", "API token lacks permission to read LXC network interfaces."
+			}
+		}
+
+		staticIfaces, hasDynamic := extractStaticLXCInterfaces(cfgNICs)
+		switch {
+		case len(staticIfaces) > 0:
+			interfaces = staticIfaces
+			ipStatus = "ok"
+			if status != "running" {
+				ipHint = "Showing static IP configuration (container stopped)."
+			}
+		case status != "running" && hasDynamic:
+			ipStatus = "dhcp_stopped"
+			ipHint = "Container uses DHCP. Start the container to view its leased IP address."
+		case status != "running":
+			ipStatus = "stopped"
+			ipHint = "Start the container to view runtime network interface addresses."
+		default:
+			ipStatus = "unavailable"
+			ipHint = "No non-loopback IP addresses reported for this container."
+		}
+		return interfaces, ipStatus, ipHint
+	}
+
+	return interfaces, "unavailable", ""
+}
+
+func normalizeNetworkInterfaces(ifaces []proxmox.NetworkInterface) []proxmox.NetworkInterface {
+	if len(ifaces) == 0 {
+		return []proxmox.NetworkInterface{}
+	}
+	out := make([]proxmox.NetworkInterface, 0, len(ifaces))
+	for _, iface := range ifaces {
+		ips := iface.IPs
+		if ips == nil {
+			ips = []proxmox.IPAddress{}
+		}
+		out = append(out, proxmox.NetworkInterface{
+			Name: iface.Name,
+			MAC:  iface.MAC,
+			IPs:  ips,
+		})
+	}
+	return out
+}
+
+func extractStaticLXCInterfaces(nics []proxmox.NICSpec) ([]proxmox.NetworkInterface, bool) {
+	out := []proxmox.NetworkInterface{}
+	hasDynamic := false
+
+	for _, nic := range nics {
+		name := strings.TrimSpace(nic.Name)
+		if name == "" {
+			name = nic.ID
+		}
+		if strings.EqualFold(name, "lo") {
+			continue
+		}
+
+		ips := []proxmox.IPAddress{}
+		seen := make(map[string]struct{})
+		for _, raw := range []string{nic.IP, nic.IP6} {
+			trimmed := strings.TrimSpace(raw)
+			if trimmed == "" {
+				continue
+			}
+			if strings.EqualFold(trimmed, "dhcp") || strings.EqualFold(trimmed, "auto") {
+				hasDynamic = true
+				continue
+			}
+			if ipEntry, ok := parseStaticIPSpec(trimmed); ok {
+				dedupKey := ipEntry.Address + "/" + strconv.Itoa(ipEntry.Prefix)
+				if _, exists := seen[dedupKey]; !exists {
+					seen[dedupKey] = struct{}{}
+					ips = append(ips, ipEntry)
+				}
+			}
+		}
+		if len(ips) > 0 {
+			out = append(out, proxmox.NetworkInterface{
+				Name: name,
+				MAC:  strings.TrimSpace(nic.MAC),
+				IPs:  ips,
+			})
+		}
+	}
+
+	return out, hasDynamic
+}
+
+func parseStaticIPSpec(raw string) (proxmox.IPAddress, bool) {
+	var (
+		addr   netip.Addr
+		prefix int
+	)
+	if pfx, err := netip.ParsePrefix(raw); err == nil {
+		addr = pfx.Addr()
+		prefix = pfx.Bits()
+	} else if parsedAddr, err := netip.ParseAddr(raw); err == nil {
+		addr = parsedAddr
+		prefix = parsedAddr.BitLen()
+	} else {
+		return proxmox.IPAddress{}, false
+	}
+
+	if addr.IsLoopback() {
+		return proxmox.IPAddress{}, false
+	}
+
+	family := "ipv4"
+	if addr.Is6() {
+		family = "ipv6"
+	}
+	addrStr := addr.String()
+	linkLocal := addr.IsLinkLocalUnicast() || strings.HasPrefix(strings.ToLower(addrStr), "fe80:")
+
+	return proxmox.IPAddress{
+		Address:   addrStr,
+		Family:    family,
+		Prefix:    prefix,
+		LinkLocal: linkLocal,
+	}, true
 }
 
 func taskStatusHandler(controller ProxmoxController) http.HandlerFunc {
@@ -856,6 +1375,10 @@ func serveIndexHTML(w http.ResponseWriter, r *http.Request, staticFS fs.FS) {
 		modTime = info.ModTime()
 	}
 	http.ServeContent(w, r, "index.html", modTime, bytes.NewReader(data))
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, errorResponse{Error: msg})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

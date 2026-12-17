@@ -40,6 +40,7 @@ export interface Snapshot {
   poll_interval_seconds: number;
   last_updated: string | null;
   error: string;
+  proxmox_url?: string;
 }
 
 export type SortField = 'name' | 'vmid' | 'cpu' | 'ram';
@@ -122,4 +123,122 @@ export interface ToastItem {
   message: string;
   taskNode?: string;
   taskUpid?: string;
+}
+
+export type RRDTimeframe = 'hour' | 'day';
+export type GuestDetailTab = 'overview' | 'tasks';
+export type IPStatus =
+  | 'ok'
+  | 'stopped'
+  | 'agent_unavailable'
+  | 'permission_denied'
+  | 'dhcp_stopped'
+  | 'unavailable';
+
+export interface GuestDiskSpec {
+  id: string;
+  spec: string;
+  storage: string;
+  size: string;
+  mount_point: string;
+  raw: string;
+}
+
+export interface GuestNICSpec {
+  id: string;
+  name: string;
+  bridge: string;
+  model: string;
+  mac: string;
+  ip: string;
+  ip6: string;
+  vlan: number;
+  firewall: boolean;
+  raw: string;
+}
+
+export interface GuestConfigSummary {
+  name: string;
+  cores: number;
+  sockets: number;
+  cpu_type: string;
+  memory_mb: number;
+  swap_mb: number;
+  balloon_mb: number;
+  os_type: string;
+  arch: string;
+  bios: string;
+  machine: string;
+  boot_order: string;
+  on_boot: boolean;
+  agent_enabled: boolean;
+  unprivileged: boolean;
+  features: string[];
+  description: string;
+  tags: string[];
+  template: boolean;
+  disks: GuestDiskSpec[];
+  nics: GuestNICSpec[];
+}
+
+export interface GuestIPAddress {
+  address: string;
+  family: 'ipv4' | 'ipv6' | string;
+  prefix: number;
+  link_local: boolean;
+}
+
+export interface GuestNetworkInterface {
+  name: string;
+  mac: string;
+  ips: GuestIPAddress[];
+}
+
+export interface GuestStatusDetail {
+  vmid: number;
+  name: string;
+  status: GuestStatus;
+  cpu: number;
+  cpus: number;
+  mem: number;
+  max_mem: number;
+  disk: number;
+  max_disk: number;
+  uptime: number;
+  pid: number;
+  lock: string;
+  tags: string[];
+  template: boolean;
+  agent: boolean;
+  net_in: number;
+  net_out: number;
+}
+
+export interface GuestDetailResponse {
+  node: string;
+  type: 'qemu' | 'lxc' | string;
+  vmid: number;
+  status: GuestStatusDetail;
+  config: GuestConfigSummary;
+  interfaces: GuestNetworkInterface[];
+  ip_status: IPStatus;
+  ip_hint: string;
+  proxmox_url?: string;
+}
+
+export interface RRDPoint {
+  time: number;
+  cpu: number | null;
+  maxcpu: number | null;
+  mem: number | null;
+  maxmem: number | null;
+  netin: number | null;
+  netout: number | null;
+  diskread: number | null;
+  diskwrite: number | null;
+}
+
+export interface GuestRRDResponse {
+  timeframe: RRDTimeframe;
+  points: RRDPoint[];
 }

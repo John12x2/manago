@@ -1,8 +1,11 @@
 import type {
   BulkPowerResponse,
   BulkPowerTarget,
+  GuestDetailResponse,
+  GuestRRDResponse,
   PowerAction,
   PowerActionResponse,
+  RRDTimeframe,
   TaskItem,
   TaskLogEntry,
   TaskLogResponse,
@@ -74,10 +77,45 @@ export async function triggerBulkPower(
   });
 }
 
-/** Fetches recent cluster tasks from the backend. */
-export async function fetchTasks(signal?: AbortSignal): Promise<TaskItem[]> {
-  const data = await requestJson<TasksListResponse>('/api/tasks', { signal });
+/** Fetches recent cluster tasks from the backend, optionally filtered by node and/or VMID. */
+export async function fetchTasks(
+  signal?: AbortSignal,
+  filter?: { node?: string; vmid?: number },
+): Promise<TaskItem[]> {
+  const params = new URLSearchParams();
+  if (filter?.node) {
+    params.set('node', filter.node);
+  }
+  if (filter?.vmid !== undefined && Number.isInteger(filter.vmid)) {
+    params.set('vmid', String(filter.vmid));
+  }
+  const query = params.toString();
+  const url = `/api/tasks${query ? `?${query}` : ''}`;
+  const data = await requestJson<TasksListResponse>(url, { signal });
   return data.tasks ?? [];
+}
+
+/** Fetches detailed configuration, status, and network interfaces for a single guest. */
+export async function fetchGuestDetail(
+  node: string,
+  type: string,
+  vmid: number,
+  signal?: AbortSignal,
+): Promise<GuestDetailResponse> {
+  const url = `/api/nodes/${encodeURIComponent(node)}/${encodeURIComponent(type)}/${vmid}/detail`;
+  return requestJson<GuestDetailResponse>(url, { signal });
+}
+
+/** Fetches RRD performance metrics for a single guest over the requested timeframe. */
+export async function fetchGuestRRD(
+  node: string,
+  type: string,
+  vmid: number,
+  timeframe: RRDTimeframe,
+  signal?: AbortSignal,
+): Promise<GuestRRDResponse> {
+  const url = `/api/nodes/${encodeURIComponent(node)}/${encodeURIComponent(type)}/${vmid}/rrddata?timeframe=${encodeURIComponent(timeframe)}`;
+  return requestJson<GuestRRDResponse>(url, { signal });
 }
 
 /** Fetches the current status of a specific node task by UPID. */

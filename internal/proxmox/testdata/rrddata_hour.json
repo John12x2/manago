@@ -1,0 +1,59 @@
+{
+  "data": [
+    {
+      "time": 1733900000,
+      "cpu": 0.082,
+      "maxcpu": 4,
+      "mem": 2147483648,
+      "maxmem": 4294967296,
+      "netin": 12450.5,
+      "netout": 8320.25,
+      "diskread": 4096.0,
+      "diskwrite": 1024.0
+    },
+    {
+      "time": 1733900060,
+      "cpu": 0.115,
+      "maxcpu": 4,
+      "mem": 2214592512,
+      "maxmem": 4294967296,
+      "netin": 15200.0,
+      "netout": 9100.75,
+      "diskread": 8192.0,
+      "diskwrite": 2048.0
+    },
+    {
+      "time": 1733900120,
+      "cpu": null,
+      "maxcpu": null,
+      "mem": null,
+      "maxmem": null,
+      "netin": null,
+      "netout": null,
+      "diskread": null,
+      "diskwrite": null
+    },
+    {
+      "time": 1733900180,
+      "cpu": 0.064,
+      "maxcpu": 4,
+      "mem": 2080374784,
+      "maxmem": 4294967296,
+      "netin": 9800.0,
+      "netout": 4200.0,
+      "diskread": 1024.0,
+      "diskwrite": 512.0
+    },
+    {
+      "time": 1733900240,
+      "cpu": 0.091,
+      "maxcpu": 4,
+      "mem": 2113929216,
+      "maxmem": 4294967296,
+      "netin": 11300.5,
+      "netout": 6400.5,
+      "diskread": 2048.0,
+      "diskwrite": 768.0
+    }
+  ]
+}

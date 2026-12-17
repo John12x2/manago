@@ -716,13 +716,25 @@ type powerCall struct {
 }
 
 type mockProxmoxController struct {
-	mu           sync.Mutex
-	powerCalls   []powerCall
-	powerFn      func(ctx context.Context, node string, guestType proxmox.GuestType, vmid int, action proxmox.PowerAction) (string, error)
-	clusterTasks []proxmox.ClusterTask
-	tasksErr     error
-	taskStatusFn func(ctx context.Context, node, upid string) (proxmox.TaskStatus, error)
-	taskLogFn    func(ctx context.Context, node, upid string, start, limit int) ([]proxmox.TaskLogEntry, error)
+	mu            sync.Mutex
+	baseURL       string
+	powerCalls    []powerCall
+	powerFn       func(ctx context.Context, node string, guestType proxmox.GuestType, vmid int, action proxmox.PowerAction) (string, error)
+	clusterTasks  []proxmox.ClusterTask
+	tasksErr      error
+	taskStatusFn  func(ctx context.Context, node, upid string) (proxmox.TaskStatus, error)
+	taskLogFn     func(ctx context.Context, node, upid string, start, limit int) ([]proxmox.TaskLogEntry, error)
+	guestStatusFn func(ctx context.Context, node string, guestType proxmox.GuestType, vmid int) (proxmox.GuestStatus, error)
+	guestConfigFn func(ctx context.Context, node string, guestType proxmox.GuestType, vmid int) (proxmox.GuestConfig, error)
+	guestRRDFn    func(ctx context.Context, node string, guestType proxmox.GuestType, vmid int, timeframe proxmox.RRDTimeframe) ([]proxmox.RRDPoint, error)
+	qemuIfacesFn  func(ctx context.Context, node string, vmid int) ([]proxmox.NetworkInterface, error)
+	lxcIfacesFn   func(ctx context.Context, node string, vmid int) ([]proxmox.NetworkInterface, error)
+}
+
+func (m *mockProxmoxController) BaseURL() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.baseURL
 }
 
 func (m *mockProxmoxController) PowerAction(ctx context.Context, node string, guestType proxmox.GuestType, vmid int, action proxmox.PowerAction) (string, error) {
@@ -780,6 +792,56 @@ func (m *mockProxmoxController) TaskLog(ctx context.Context, node, upid string, 
 		return fn(ctx, node, upid, start, limit)
 	}
 	return []proxmox.TaskLogEntry{{LineNumber: 1, Text: "TASK OK"}}, nil
+}
+
+func (m *mockProxmoxController) GuestStatus(ctx context.Context, node string, guestType proxmox.GuestType, vmid int) (proxmox.GuestStatus, error) {
+	m.mu.Lock()
+	fn := m.guestStatusFn
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, node, guestType, vmid)
+	}
+	return proxmox.GuestStatus{VMID: vmid, Name: "guest", Status: "running"}, nil
+}
+
+func (m *mockProxmoxController) GuestConfig(ctx context.Context, node string, guestType proxmox.GuestType, vmid int) (proxmox.GuestConfig, error) {
+	m.mu.Lock()
+	fn := m.guestConfigFn
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, node, guestType, vmid)
+	}
+	return proxmox.GuestConfig{Name: "guest", Tags: []string{}, Disks: []proxmox.DiskSpec{}, NICs: []proxmox.NICSpec{}}, nil
+}
+
+func (m *mockProxmoxController) GuestRRDData(ctx context.Context, node string, guestType proxmox.GuestType, vmid int, timeframe proxmox.RRDTimeframe) ([]proxmox.RRDPoint, error) {
+	m.mu.Lock()
+	fn := m.guestRRDFn
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, node, guestType, vmid, timeframe)
+	}
+	return []proxmox.RRDPoint{}, nil
+}
+
+func (m *mockProxmoxController) QEMUAgentInterfaces(ctx context.Context, node string, vmid int) ([]proxmox.NetworkInterface, error) {
+	m.mu.Lock()
+	fn := m.qemuIfacesFn
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, node, vmid)
+	}
+	return []proxmox.NetworkInterface{}, nil
+}
+
+func (m *mockProxmoxController) LXCInterfaces(ctx context.Context, node string, vmid int) ([]proxmox.NetworkInterface, error) {
+	m.mu.Lock()
+	fn := m.lxcIfacesFn
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, node, vmid)
+	}
+	return []proxmox.NetworkInterface{}, nil
 }
 
 func (m *mockProxmoxController) PowerCallCount() int {
@@ -1397,6 +1459,546 @@ func TestTasksEndpoints(t *testing.T) {
 		errHandler.ServeHTTP(recLog, reqLog)
 		if recLog.Code != http.StatusOK || strings.TrimSpace(recLog.Body.String()) != `{"lines":[]}` {
 			t.Fatalf("GET empty log = %d body=%s, want 200 {\"lines\":[]}", recLog.Code, recLog.Body.String())
+		}
+	})
+
+	t.Run("GET /api/tasks filters by node and vmid before capping and validates query params", func(t *testing.T) {
+		tasks := make([]proxmox.ClusterTask, 0, 60)
+		// Add 55 newer tasks for other guests/nodes so un-filtered capping would drop older matches.
+		for i := 0; i < 55; i++ {
+			tasks = append(tasks, proxmox.ClusterTask{
+				UPID:      fmt.Sprintf("UPID:pve2:1:1:%d:qmstart:200:user@pve:", i),
+				Node:      "pve2",
+				Type:      "qmstart",
+				ID:        "200",
+				User:      "user@pve",
+				Status:    "OK",
+				StartTime: int64(5000 + i),
+				EndTime:   int64(5005 + i),
+			})
+		}
+		tasks = append(tasks,
+			proxmox.ClusterTask{
+				UPID:      "UPID:pve:1:1:100:qmstart:100:user@pve:",
+				Node:      "pve",
+				Type:      "qmstart",
+				ID:        "100",
+				User:      "user@pve",
+				Status:    "OK",
+				StartTime: 1000,
+				EndTime:   1005,
+			},
+			proxmox.ClusterTask{
+				UPID:      "UPID:pve:1:1:101:qmstop:100:user@pve:",
+				Node:      "pve",
+				Type:      "qmstop",
+				ID:        "100",
+				User:      "user@pve",
+				Status:    "OK",
+				StartTime: 1200,
+				EndTime:   1205,
+			},
+			proxmox.ClusterTask{
+				UPID:      "UPID:pve2:1:1:102:qmstart:100:user@pve:",
+				Node:      "pve2",
+				Type:      "qmstart",
+				ID:        "100",
+				User:      "user@pve",
+				Status:    "OK",
+				StartTime: 1300,
+				EndTime:   1305,
+			},
+		)
+
+		ctrl := &mockProxmoxController{clusterTasks: tasks}
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
+
+		req := httptest.NewRequest(http.MethodGet, "/api/tasks?node=pve&vmid=100", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/tasks?node=pve&vmid=100 status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+		var resp tasksResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode filtered tasks: %v", err)
+		}
+		if len(resp.Tasks) != 2 {
+			t.Fatalf("len(tasks) = %d, want 2 (%+v)", len(resp.Tasks), resp.Tasks)
+		}
+		if resp.Tasks[0].StartTime != 1200 || resp.Tasks[1].StartTime != 1000 {
+			t.Fatalf("unexpected task order/items: %+v", resp.Tasks)
+		}
+
+		// No matches returns non-nil empty tasks array.
+		emptyReq := httptest.NewRequest(http.MethodGet, "/api/tasks?node=pve&vmid=999", nil)
+		emptyRec := httptest.NewRecorder()
+		handler.ServeHTTP(emptyRec, emptyReq)
+		if emptyRec.Code != http.StatusOK || strings.TrimSpace(emptyRec.Body.String()) != `{"tasks":[]}` {
+			t.Fatalf("GET empty filtered tasks = %d %s, want 200 {\"tasks\":[]}", emptyRec.Code, emptyRec.Body.String())
+		}
+
+		for _, badQuery := range []string{
+			"/api/tasks?node=-bad",
+			"/api/tasks?node=bad_node",
+			"/api/tasks?vmid=0100",
+			"/api/tasks?vmid=99",
+			"/api/tasks?vmid=abc",
+		} {
+			badReq := httptest.NewRequest(http.MethodGet, badQuery, nil)
+			badRec := httptest.NewRecorder()
+			handler.ServeHTTP(badRec, badReq)
+			if badRec.Code != http.StatusBadRequest {
+				t.Fatalf("GET %s status = %d, want 400 (body=%s)", badQuery, badRec.Code, badRec.Body.String())
+			}
+		}
+	})
+}
+
+func TestGuestDetailEndpoint(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	t.Run("QEMU running with agent IPs, DTO mapping, and sanitized proxmox_url", func(t *testing.T) {
+		ctrl := &mockProxmoxController{
+			baseURL: "https://root:secret@pve.lab.local:8006/some/path?token=xyz#frag",
+			guestStatusFn: func(_ context.Context, node string, guestType proxmox.GuestType, vmid int) (proxmox.GuestStatus, error) {
+				if node != "pve" || guestType != proxmox.GuestQEMU || vmid != 100 {
+					t.Fatalf("unexpected GuestStatus args: %s %s %d", node, guestType, vmid)
+				}
+				return proxmox.GuestStatus{
+					VMID:     100,
+					Name:     "ubuntu-app",
+					Status:   "running",
+					CPU:      0.125,
+					CPUs:     4,
+					Mem:      2 << 30,
+					MaxMem:   4 << 30,
+					Disk:     10 << 30,
+					MaxDisk:  32 << 30,
+					Uptime:   3600,
+					PID:      12345,
+					Lock:     "",
+					Tags:     "prod; web ",
+					Template: 0,
+					Agent:    1,
+					NetIn:    1000,
+					NetOut:   2000,
+				}, nil
+			},
+			guestConfigFn: func(context.Context, string, proxmox.GuestType, int) (proxmox.GuestConfig, error) {
+				return proxmox.GuestConfig{
+					Name:         "ubuntu-app",
+					Cores:        4,
+					Sockets:      1,
+					CPUType:      "host",
+					MemoryMB:     4096,
+					OSType:       "l26",
+					BIOS:         "ovmf",
+					Machine:      "q35",
+					BootOrder:    "order=scsi0",
+					OnBoot:       true,
+					AgentEnabled: true,
+					Features:     "nesting=1, keyctl=1",
+					Description:  "App server",
+					Tags:         []string{"prod", "web"},
+					Disks: []proxmox.DiskSpec{
+						{ID: "scsi0", Spec: "local-lvm:vm-100-disk-0", Storage: "local-lvm", Size: "32G"},
+					},
+					NICs: []proxmox.NICSpec{
+						{ID: "net0", Bridge: "vmbr0", Model: "virtio", MAC: "AA:BB:CC:DD:EE:FF", VLAN: "20", Firewall: true},
+						{ID: "net1", Bridge: "vmbr1", Model: "virtio", MAC: "AA:BB:CC:DD:EE:00", VLAN: ""},
+					},
+				}, nil
+			},
+			qemuIfacesFn: func(context.Context, string, int) ([]proxmox.NetworkInterface, error) {
+				return []proxmox.NetworkInterface{
+					{
+						Name: "ens18",
+						MAC:  "AA:BB:CC:DD:EE:FF",
+						IPs: []proxmox.IPAddress{
+							{Address: "192.168.10.50", Family: "ipv4", Prefix: 24},
+						},
+					},
+				}, nil
+			},
+		}
+
+		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
+		req := httptest.NewRequest(http.MethodGet, "/api/nodes/pve/qemu/100/detail", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+		assertSecurityHeaders(t, rec.Header())
+
+		bodyStr := rec.Body.String()
+		for _, leaked := range []string{"root", "secret", "token=xyz", "#frag", "/some/path"} {
+			if strings.Contains(bodyStr, leaked) {
+				t.Fatalf("response leaked %q: %s", leaked, bodyStr)
+			}
+		}
+
+		var raw map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+			t.Fatalf("decode raw JSON: %v", err)
+		}
+		statusObj := raw["status"].(map[string]any)
+		if agentBool, ok := statusObj["agent"].(bool); !ok || !agentBool {
+			t.Fatalf("expected status.agent boolean true, got %#v", statusObj["agent"])
+		}
+		cfgObj := raw["config"].(map[string]any)
+		featuresArr, ok := cfgObj["features"].([]any)
+		if !ok || len(featuresArr) != 2 || featuresArr[0] != "nesting=1" || featuresArr[1] != "keyctl=1" {
+			t.Fatalf("expected config.features string array, got %#v", cfgObj["features"])
+		}
+		nicsArr := cfgObj["nics"].([]any)
+		if vlanNum, ok := nicsArr[0].(map[string]any)["vlan"].(float64); !ok || vlanNum != 20 {
+			t.Fatalf("expected nic[0].vlan numeric 20, got %#v", nicsArr[0].(map[string]any)["vlan"])
+		}
+		if vlanNum1, ok := nicsArr[1].(map[string]any)["vlan"].(float64); !ok || vlanNum1 != 0 {
+			t.Fatalf("expected nic[1].vlan numeric 0, got %#v", nicsArr[1].(map[string]any)["vlan"])
+		}
+
+		var resp guestDetailResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode typed detail response: %v", err)
+		}
+		if resp.Node != "pve" || resp.Type != "qemu" || resp.VMID != 100 {
+			t.Fatalf("unexpected top-level identity: %+v", resp)
+		}
+		if resp.IPStatus != "ok" || resp.IPHint != "" {
+			t.Fatalf("unexpected ip_status/hint: %q / %q", resp.IPStatus, resp.IPHint)
+		}
+		if len(resp.Interfaces) != 1 || resp.Interfaces[0].IPs[0].Address != "192.168.10.50" {
+			t.Fatalf("unexpected interfaces: %+v", resp.Interfaces)
+		}
+		if resp.ProxmoxURL != "https://pve.lab.local:8006/#v1:0:=qemu%2F100" {
+			t.Fatalf("proxmox_url = %q, want %q", resp.ProxmoxURL, "https://pve.lab.local:8006/#v1:0:=qemu%2F100")
+		}
+	})
+
+	t.Run("QEMU running without agent returns 200 agent_unavailable with hint", func(t *testing.T) {
+		ctrl := &mockProxmoxController{
+			guestStatusFn: func(context.Context, string, proxmox.GuestType, int) (proxmox.GuestStatus, error) {
+				return proxmox.GuestStatus{VMID: 100, Status: "running"}, nil
+			},
+			qemuIfacesFn: func(context.Context, string, int) ([]proxmox.NetworkInterface, error) {
+				return nil, fmt.Errorf("%w: QEMU guest agent is not running", proxmox.ErrUpstream)
+			},
+		}
+		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
+		req := httptest.NewRequest(http.MethodGet, "/api/nodes/pve/qemu/100/detail", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		var resp guestDetailResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		if resp.IPStatus != "agent_unavailable" || resp.IPHint == "" {
+			t.Fatalf("got ip_status=%q ip_hint=%q, want agent_unavailable + hint", resp.IPStatus, resp.IPHint)
+		}
+		if resp.Interfaces == nil || len(resp.Interfaces) != 0 {
+			t.Fatalf("expected non-nil empty interfaces, got %#v", resp.Interfaces)
+		}
+	})
+
+	t.Run("QEMU running with 403 on agent returns 200 permission_denied with hint", func(t *testing.T) {
+		ctrl := &mockProxmoxController{
+			guestStatusFn: func(context.Context, string, proxmox.GuestType, int) (proxmox.GuestStatus, error) {
+				return proxmox.GuestStatus{VMID: 100, Status: "running"}, nil
+			},
+			qemuIfacesFn: func(context.Context, string, int) ([]proxmox.NetworkInterface, error) {
+				return nil, proxmox.ErrForbidden
+			},
+		}
+		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
+		req := httptest.NewRequest(http.MethodGet, "/api/nodes/pve/qemu/100/detail", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		var resp guestDetailResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		if resp.IPStatus != "permission_denied" || !strings.Contains(resp.IPHint, "VM.Monitor") {
+			t.Fatalf("got ip_status=%q ip_hint=%q, want permission_denied + VM.Monitor hint", resp.IPStatus, resp.IPHint)
+		}
+	})
+
+	t.Run("QEMU stopped returns 200 stopped without calling guest agent", func(t *testing.T) {
+		agentCalled := false
+		ctrl := &mockProxmoxController{
+			guestStatusFn: func(context.Context, string, proxmox.GuestType, int) (proxmox.GuestStatus, error) {
+				return proxmox.GuestStatus{VMID: 100, Status: "stopped"}, nil
+			},
+			qemuIfacesFn: func(context.Context, string, int) ([]proxmox.NetworkInterface, error) {
+				agentCalled = true
+				return nil, nil
+			},
+		}
+		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
+		req := httptest.NewRequest(http.MethodGet, "/api/nodes/pve/qemu/100/detail", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		if agentCalled {
+			t.Fatal("QEMUAgentInterfaces should not be called when VM is stopped")
+		}
+		var resp guestDetailResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		if resp.IPStatus != "stopped" || resp.IPHint == "" {
+			t.Fatalf("got ip_status=%q ip_hint=%q, want stopped + hint", resp.IPStatus, resp.IPHint)
+		}
+	})
+
+	t.Run("LXC running returns runtime interfaces", func(t *testing.T) {
+		ctrl := &mockProxmoxController{
+			guestStatusFn: func(context.Context, string, proxmox.GuestType, int) (proxmox.GuestStatus, error) {
+				return proxmox.GuestStatus{VMID: 200, Status: "running"}, nil
+			},
+			lxcIfacesFn: func(context.Context, string, int) ([]proxmox.NetworkInterface, error) {
+				return []proxmox.NetworkInterface{
+					{
+						Name: "eth0",
+						MAC:  "BC:24:11:22:33:44",
+						IPs: []proxmox.IPAddress{
+							{Address: "10.0.0.200", Family: "ipv4", Prefix: 24},
+						},
+					},
+				}, nil
+			},
+		}
+		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
+		req := httptest.NewRequest(http.MethodGet, "/api/nodes/pve/lxc/200/detail", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		var resp guestDetailResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		if resp.IPStatus != "ok" || len(resp.Interfaces) != 1 || resp.Interfaces[0].IPs[0].Address != "10.0.0.200" {
+			t.Fatalf("unexpected LXC running response: %+v", resp)
+		}
+	})
+
+	t.Run("LXC stopped with static IP returns ok and static hint", func(t *testing.T) {
+		ctrl := &mockProxmoxController{
+			guestStatusFn: func(context.Context, string, proxmox.GuestType, int) (proxmox.GuestStatus, error) {
+				return proxmox.GuestStatus{VMID: 200, Status: "stopped"}, nil
+			},
+			guestConfigFn: func(context.Context, string, proxmox.GuestType, int) (proxmox.GuestConfig, error) {
+				return proxmox.GuestConfig{
+					Name:         "pihole",
+					Unprivileged: true,
+					NICs: []proxmox.NICSpec{
+						{ID: "net0", Name: "eth0", MAC: "BC:24:11:22:33:44", IP: "192.168.1.53/24", IP6: "fd00::53/64"},
+						{ID: "net1", Name: "lo", IP: "127.0.0.1/8"},
+					},
+				}, nil
+			},
+		}
+		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
+		req := httptest.NewRequest(http.MethodGet, "/api/nodes/pve/lxc/200/detail", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		var resp guestDetailResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		if resp.IPStatus != "ok" || !strings.Contains(resp.IPHint, "static IP") {
+			t.Fatalf("got ip_status=%q ip_hint=%q, want ok + static IP hint", resp.IPStatus, resp.IPHint)
+		}
+		if len(resp.Interfaces) != 1 || resp.Interfaces[0].Name != "eth0" || len(resp.Interfaces[0].IPs) != 2 {
+			t.Fatalf("unexpected static LXC interfaces: %+v", resp.Interfaces)
+		}
+	})
+
+	t.Run("LXC stopped with DHCP returns dhcp_stopped", func(t *testing.T) {
+		ctrl := &mockProxmoxController{
+			guestStatusFn: func(context.Context, string, proxmox.GuestType, int) (proxmox.GuestStatus, error) {
+				return proxmox.GuestStatus{VMID: 201, Status: "stopped"}, nil
+			},
+			guestConfigFn: func(context.Context, string, proxmox.GuestType, int) (proxmox.GuestConfig, error) {
+				return proxmox.GuestConfig{
+					Name: "dhcp-ct",
+					NICs: []proxmox.NICSpec{
+						{ID: "net0", Name: "eth0", IP: "dhcp"},
+					},
+				}, nil
+			},
+		}
+		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
+		req := httptest.NewRequest(http.MethodGet, "/api/nodes/pve/lxc/201/detail", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		var resp guestDetailResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		if resp.IPStatus != "dhcp_stopped" || !strings.Contains(resp.IPHint, "DHCP") {
+			t.Fatalf("got ip_status=%q ip_hint=%q, want dhcp_stopped + DHCP hint", resp.IPStatus, resp.IPHint)
+		}
+	})
+
+	t.Run("validation and error mapping", func(t *testing.T) {
+		ctrl := &mockProxmoxController{}
+		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
+
+		for _, badPath := range []string{
+			"/api/nodes/-bad/qemu/100/detail",
+			"/api/nodes/pve/openvz/100/detail",
+			"/api/nodes/pve/qemu/0100/detail",
+			"/api/nodes/pve/qemu/99/detail",
+		} {
+			req := httptest.NewRequest(http.MethodGet, badPath, nil)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("GET %s status = %d, want 400", badPath, rec.Code)
+			}
+		}
+
+		nilHandler := NewRouter(testStaticFS(), "0.1.0-test", nil, nil, true, logger)
+		nilReq := httptest.NewRequest(http.MethodGet, "/api/nodes/pve/qemu/100/detail", nil)
+		nilRec := httptest.NewRecorder()
+		nilHandler.ServeHTTP(nilRec, nilReq)
+		if nilRec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("nil controller status = %d, want 503", nilRec.Code)
+		}
+
+		notFoundCtrl := &mockProxmoxController{
+			guestStatusFn: func(context.Context, string, proxmox.GuestType, int) (proxmox.GuestStatus, error) {
+				return proxmox.GuestStatus{}, proxmox.ErrNotFound
+			},
+		}
+		nfRec := httptest.NewRecorder()
+		NewRouter(testStaticFS(), "0.1.0-test", nil, notFoundCtrl, true, logger).ServeHTTP(nfRec, httptest.NewRequest(http.MethodGet, "/api/nodes/pve/qemu/100/detail", nil))
+		if nfRec.Code != http.StatusNotFound {
+			t.Fatalf("404 error mapping status = %d, want 404", nfRec.Code)
+		}
+
+		upstreamCtrl := &mockProxmoxController{
+			guestConfigFn: func(context.Context, string, proxmox.GuestType, int) (proxmox.GuestConfig, error) {
+				return proxmox.GuestConfig{}, fmt.Errorf("%w: PVEAPIToken=secret-body", proxmox.ErrUpstream)
+			},
+		}
+		upRec := httptest.NewRecorder()
+		NewRouter(testStaticFS(), "0.1.0-test", nil, upstreamCtrl, true, logger).ServeHTTP(upRec, httptest.NewRequest(http.MethodGet, "/api/nodes/pve/qemu/100/detail", nil))
+		if upRec.Code != http.StatusBadGateway {
+			t.Fatalf("502 error mapping status = %d, want 502", upRec.Code)
+		}
+		if strings.Contains(upRec.Body.String(), "secret-body") {
+			t.Fatalf("error response leaked raw upstream body: %s", upRec.Body.String())
+		}
+	})
+}
+
+func TestGuestRRDEndpoint(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	t.Run("defaults to hour, supports day, and preserves nil gaps", func(t *testing.T) {
+		var gotTimeframes []proxmox.RRDTimeframe
+		cpuVal := 0.25
+		memVal := 1024.0
+		ctrl := &mockProxmoxController{
+			guestRRDFn: func(_ context.Context, node string, guestType proxmox.GuestType, vmid int, tf proxmox.RRDTimeframe) ([]proxmox.RRDPoint, error) {
+				if node != "pve" || guestType != proxmox.GuestQEMU || vmid != 100 {
+					t.Fatalf("unexpected GuestRRDData args: %s %s %d", node, guestType, vmid)
+				}
+				gotTimeframes = append(gotTimeframes, tf)
+				return []proxmox.RRDPoint{
+					{Time: 1700000000, CPU: &cpuVal, Mem: &memVal},
+					{Time: 1700000060, CPU: nil, Mem: nil},
+				}, nil
+			},
+		}
+
+		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
+
+		// Default (omitted timeframe -> hour)
+		reqDefault := httptest.NewRequest(http.MethodGet, "/api/nodes/pve/qemu/100/rrddata", nil)
+		recDefault := httptest.NewRecorder()
+		handler.ServeHTTP(recDefault, reqDefault)
+		if recDefault.Code != http.StatusOK {
+			t.Fatalf("default rrddata status = %d, want 200 (body=%s)", recDefault.Code, recDefault.Body.String())
+		}
+		var respDefault guestRRDResponse
+		if err := json.Unmarshal(recDefault.Body.Bytes(), &respDefault); err != nil {
+			t.Fatalf("decode default rrddata: %v", err)
+		}
+		if respDefault.Timeframe != "hour" || len(respDefault.Points) != 2 {
+			t.Fatalf("unexpected default rrddata response: %+v", respDefault)
+		}
+		if respDefault.Points[0].CPU == nil || *respDefault.Points[0].CPU != 0.25 || respDefault.Points[1].CPU != nil || respDefault.Points[1].Mem != nil {
+			t.Fatalf("nil gaps not preserved: %+v", respDefault.Points)
+		}
+
+		// Explicit timeframe=hour and timeframe=day
+		for _, tf := range []string{"hour", "day"} {
+			req := httptest.NewRequest(http.MethodGet, "/api/nodes/pve/qemu/100/rrddata?timeframe="+tf, nil)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("timeframe=%s status = %d, want 200", tf, rec.Code)
+			}
+			var resp guestRRDResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode timeframe=%s: %v", tf, err)
+			}
+			if resp.Timeframe != tf {
+				t.Fatalf("resp.Timeframe = %q, want %q", resp.Timeframe, tf)
+			}
+		}
+
+		if len(gotTimeframes) != 3 || gotTimeframes[0] != proxmox.TimeframeHour || gotTimeframes[1] != proxmox.TimeframeHour || gotTimeframes[2] != proxmox.TimeframeDay {
+			t.Fatalf("unexpected GuestRRDData timeframes called: %+v", gotTimeframes)
+		}
+	})
+
+	t.Run("invalid timeframe and path params return 400", func(t *testing.T) {
+		ctrl := &mockProxmoxController{}
+		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
+
+		for _, badURL := range []string{
+			"/api/nodes/pve/qemu/100/rrddata?timeframe=week",
+			"/api/nodes/pve/qemu/100/rrddata?timeframe=year",
+			"/api/nodes/-bad/qemu/100/rrddata?timeframe=hour",
+			"/api/nodes/pve/bad/100/rrddata?timeframe=hour",
+			"/api/nodes/pve/qemu/0100/rrddata?timeframe=hour",
+		} {
+			req := httptest.NewRequest(http.MethodGet, badURL, nil)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("GET %s status = %d, want 400", badURL, rec.Code)
+			}
 		}
 	})
 }

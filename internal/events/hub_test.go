@@ -963,3 +963,81 @@ func TestHubShutdownWithActiveTrackTaskWatcher(t *testing.T) {
 		t.Fatalf("hub.Done() closed before active WaitTask watcher exited")
 	}
 }
+
+func TestHubWithProxmoxURLSanitizesAndPropagates(t *testing.T) {
+	t.Run("sanitizes credentials path query fragment and propagates across poll states", func(t *testing.T) {
+		var attempt atomic.Int32
+		fetcher := &scriptFetcher{
+			fn: func(ctx context.Context, _ int) ([]proxmox.Resource, error) {
+				if attempt.Add(1) == 1 {
+					return sampleResources(10), nil
+				}
+				return nil, proxmox.ErrUnreachable
+			},
+		}
+
+		hub := NewHub(
+			fetcher,
+			15*time.Millisecond,
+			true,
+			slog.New(slog.NewTextHandler(&syncBuffer{}, nil)),
+			withMinPollInterval(10*time.Millisecond),
+			WithProxmoxURL("https://admin:supersecret@pve.lab.local:8006/api2/json?token=xyz#frag"),
+		)
+
+		initial := hub.Snapshot()
+		if initial.ProxmoxURL != "https://pve.lab.local:8006" {
+			t.Fatalf("initial Snapshot().ProxmoxURL = %q, want %q", initial.ProxmoxURL, "https://pve.lab.local:8006")
+		}
+
+		sub, unsub := hub.Subscribe()
+		defer unsub()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer func() {
+			cancel()
+			<-hub.Done()
+		}()
+
+		hub.Start(ctx)
+
+		// First broadcast: poll success rebuilds Snapshot and must keep ProxmoxURL.
+		select {
+		case snap := <-sub:
+			if !snap.Connected || snap.ProxmoxURL != "https://pve.lab.local:8006" {
+				t.Fatalf("success Snapshot = %+v, want ProxmoxURL=%q", snap, "https://pve.lab.local:8006")
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for success snapshot")
+		}
+
+		// Second broadcast: poll error must also preserve sanitized ProxmoxURL.
+		select {
+		case snap := <-sub:
+			if snap.Connected || snap.ProxmoxURL != "https://pve.lab.local:8006" {
+				t.Fatalf("error Snapshot = %+v, want ProxmoxURL=%q", snap, "https://pve.lab.local:8006")
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for error snapshot")
+		}
+
+		if got := hub.Snapshot().ProxmoxURL; got != "https://pve.lab.local:8006" {
+			t.Fatalf("hub.Snapshot().ProxmoxURL = %q, want %q", got, "https://pve.lab.local:8006")
+		}
+	})
+
+	t.Run("invalid proxmox url is cleared and omitted from JSON", func(t *testing.T) {
+		hub := NewHub(nil, 5*time.Second, true, nil, WithProxmoxURL("javascript:alert(1)"))
+		snap := hub.Snapshot()
+		if snap.ProxmoxURL != "" {
+			t.Fatalf("expected empty ProxmoxURL for invalid input, got %q", snap.ProxmoxURL)
+		}
+		raw, err := json.Marshal(snap)
+		if err != nil {
+			t.Fatalf("json.Marshal failed: %v", err)
+		}
+		if strings.Contains(string(raw), "proxmox_url") {
+			t.Fatalf("expected proxmox_url to be omitted when empty, got %s", string(raw))
+		}
+	})
+}

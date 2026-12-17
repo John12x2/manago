@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -140,6 +141,14 @@ func NewClient(cfg config.ProxmoxConfig, opts ...Option) (*Client, error) {
 		logger:           cc.logger,
 		maxResponseBytes: cc.maxResponseBytes,
 	}, nil
+}
+
+// BaseURL returns the sanitized Proxmox origin URL (scheme://host) without credentials, path, query, or fragment.
+func (c *Client) BaseURL() string {
+	if c == nil {
+		return ""
+	}
+	return SanitizeOriginURL(c.baseURL)
 }
 
 // LogValue implements slog.LogValuer without exposing credentials.
@@ -292,6 +301,238 @@ func (c *Client) GuestStatus(ctx context.Context, node string, guestType GuestTy
 		return GuestStatus{}, err
 	}
 	return env.Data, nil
+}
+
+// GuestConfig queries GET /api2/json/nodes/{node}/{type}/{vmid}/config and returns
+// an allowlisted, display-safe GuestConfig with sensitive fields stripped.
+func (c *Client) GuestConfig(ctx context.Context, node string, guestType GuestType, vmid int) (GuestConfig, error) {
+	if err := ValidateNode(node); err != nil {
+		return GuestConfig{}, err
+	}
+	if err := ValidateGuestType(guestType); err != nil {
+		return GuestConfig{}, err
+	}
+	if err := ValidateVMID(vmid); err != nil {
+		return GuestConfig{}, err
+	}
+
+	path := buildPath("nodes", node, string(guestType), strconv.Itoa(vmid), "config")
+	var env apiEnvelope[map[string]any]
+	if err := c.doRead(ctx, path, nil, &env); err != nil {
+		return GuestConfig{}, err
+	}
+	return ParseGuestConfig(guestType, env.Data), nil
+}
+
+// GuestRRDData queries GET /api2/json/nodes/{node}/{type}/{vmid}/rrddata for guest
+// performance time-series data over the validated timeframe.
+func (c *Client) GuestRRDData(ctx context.Context, node string, guestType GuestType, vmid int, timeframe RRDTimeframe) ([]RRDPoint, error) {
+	if err := ValidateNode(node); err != nil {
+		return nil, err
+	}
+	if err := ValidateGuestType(guestType); err != nil {
+		return nil, err
+	}
+	if err := ValidateVMID(vmid); err != nil {
+		return nil, err
+	}
+	if err := ValidateRRDTimeframe(timeframe); err != nil {
+		return nil, err
+	}
+
+	query := url.Values{}
+	query.Set("timeframe", string(timeframe))
+	query.Set("cf", "AVERAGE")
+
+	path := buildPath("nodes", node, string(guestType), strconv.Itoa(vmid), "rrddata")
+	var env apiEnvelope[[]RRDPoint]
+	if err := c.doRead(ctx, path, query, &env); err != nil {
+		return nil, err
+	}
+	if env.Data == nil {
+		return []RRDPoint{}, nil
+	}
+	return env.Data, nil
+}
+
+type rawAgentInterfacesResult struct {
+	Result []rawAgentInterface `json:"result"`
+}
+
+type rawAgentIPAddress struct {
+	IPAddress     string `json:"ip-address"`
+	IPAddressType string `json:"ip-address-type"`
+	Prefix        int    `json:"prefix"`
+}
+
+type rawAgentInterface struct {
+	Name            string              `json:"name"`
+	HardwareAddress string              `json:"hardware-address"`
+	IPAddresses     []rawAgentIPAddress `json:"ip-addresses"`
+}
+
+type rawLXCInterface struct {
+	Name        string              `json:"name"`
+	HWAddr      string              `json:"hwaddr"`
+	Inet        string              `json:"inet"`
+	Inet6       string              `json:"inet6"`
+	IPAddresses []rawAgentIPAddress `json:"ip-addresses"`
+}
+
+// QEMUAgentInterfaces queries GET /api2/json/nodes/{node}/qemu/{vmid}/agent/network-get-interfaces
+// and returns non-loopback interfaces with normalized IP metadata.
+func (c *Client) QEMUAgentInterfaces(ctx context.Context, node string, vmid int) ([]NetworkInterface, error) {
+	if err := ValidateNode(node); err != nil {
+		return nil, err
+	}
+	if err := ValidateVMID(vmid); err != nil {
+		return nil, err
+	}
+
+	path := buildPath("nodes", node, string(GuestQEMU), strconv.Itoa(vmid), "agent", "network-get-interfaces")
+	var env apiEnvelope[rawAgentInterfacesResult]
+	if err := c.doRead(ctx, path, nil, &env); err != nil {
+		return nil, err
+	}
+
+	out := make([]NetworkInterface, 0, len(env.Data.Result))
+	for _, rawIface := range env.Data.Result {
+		name := strings.TrimSpace(rawIface.Name)
+		if strings.EqualFold(name, "lo") {
+			continue
+		}
+		iface := NetworkInterface{
+			Name: name,
+			MAC:  strings.TrimSpace(rawIface.HardwareAddress),
+			IPs:  []IPAddress{},
+		}
+		seen := make(map[string]struct{})
+		for _, rawIP := range rawIface.IPAddresses {
+			addNormalizedIP(&iface.IPs, seen, rawIP.IPAddress, rawIP.IPAddressType, rawIP.Prefix)
+		}
+		out = append(out, iface)
+	}
+	return out, nil
+}
+
+// LXCInterfaces queries GET /api2/json/nodes/{node}/lxc/{vmid}/interfaces and returns
+// non-loopback interfaces combining ip-addresses and inet/inet6 CIDR fields without duplicates.
+func (c *Client) LXCInterfaces(ctx context.Context, node string, vmid int) ([]NetworkInterface, error) {
+	if err := ValidateNode(node); err != nil {
+		return nil, err
+	}
+	if err := ValidateVMID(vmid); err != nil {
+		return nil, err
+	}
+
+	path := buildPath("nodes", node, string(GuestLXC), strconv.Itoa(vmid), "interfaces")
+	var env apiEnvelope[[]rawLXCInterface]
+	if err := c.doRead(ctx, path, nil, &env); err != nil {
+		return nil, err
+	}
+
+	out := make([]NetworkInterface, 0, len(env.Data))
+	for _, rawIface := range env.Data {
+		name := strings.TrimSpace(rawIface.Name)
+		if strings.EqualFold(name, "lo") {
+			continue
+		}
+		iface := NetworkInterface{
+			Name: name,
+			MAC:  strings.TrimSpace(rawIface.HWAddr),
+			IPs:  []IPAddress{},
+		}
+		seen := make(map[string]struct{})
+		for _, rawIP := range rawIface.IPAddresses {
+			addNormalizedIP(&iface.IPs, seen, rawIP.IPAddress, rawIP.IPAddressType, rawIP.Prefix)
+		}
+		addNormalizedCIDR(&iface.IPs, seen, rawIface.Inet)
+		addNormalizedCIDR(&iface.IPs, seen, rawIface.Inet6)
+		out = append(out, iface)
+	}
+	return out, nil
+}
+
+func addNormalizedCIDR(dst *[]IPAddress, seen map[string]struct{}, rawCIDR string) {
+	trimmed := strings.TrimSpace(rawCIDR)
+	if trimmed == "" {
+		return
+	}
+	if pfx, err := netip.ParsePrefix(trimmed); err == nil {
+		addr := pfx.Addr()
+		if addr.IsLoopback() {
+			return
+		}
+		family := "ipv4"
+		if addr.Is6() {
+			family = "ipv6"
+		}
+		addNormalizedIP(dst, seen, addr.String(), family, pfx.Bits())
+		return
+	}
+	if addr, err := netip.ParseAddr(trimmed); err == nil {
+		if addr.IsLoopback() {
+			return
+		}
+		family := "ipv4"
+		if addr.Is6() {
+			family = "ipv6"
+		}
+		addNormalizedIP(dst, seen, addr.String(), family, addr.BitLen())
+	}
+}
+
+func addNormalizedIP(dst *[]IPAddress, seen map[string]struct{}, rawIP, rawFamily string, prefix int) {
+	trimmed := strings.TrimSpace(rawIP)
+	if trimmed == "" {
+		return
+	}
+
+	var (
+		addrStr   string
+		family    string
+		linkLocal bool
+	)
+
+	if addr, err := netip.ParseAddr(trimmed); err == nil {
+		if addr.IsLoopback() {
+			return
+		}
+		addrStr = addr.String()
+		if addr.Is4() {
+			family = "ipv4"
+		} else {
+			family = "ipv6"
+		}
+		linkLocal = addr.IsLinkLocalUnicast() || strings.HasPrefix(strings.ToLower(addrStr), "fe80:")
+	} else {
+		if strings.HasPrefix(trimmed, "127.") || trimmed == "::1" {
+			return
+		}
+		addrStr = trimmed
+		family = strings.ToLower(strings.TrimSpace(rawFamily))
+		if family != "ipv4" && family != "ipv6" {
+			if strings.Contains(trimmed, ":") {
+				family = "ipv6"
+			} else {
+				family = "ipv4"
+			}
+		}
+		linkLocal = strings.HasPrefix(strings.ToLower(addrStr), "fe80:")
+	}
+
+	dedupKey := addrStr + "/" + strconv.Itoa(prefix)
+	if _, exists := seen[dedupKey]; exists {
+		return
+	}
+	seen[dedupKey] = struct{}{}
+
+	*dst = append(*dst, IPAddress{
+		Address:   addrStr,
+		Family:    family,
+		Prefix:    prefix,
+		LinkLocal: linkLocal,
+	})
 }
 
 // PowerAction triggers a guest power state transition via POST /api2/json/nodes/{node}/{type}/{vmid}/status/{action}
