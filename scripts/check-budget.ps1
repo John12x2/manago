@@ -290,7 +290,7 @@ try {
         try {
             $rootResp = Invoke-LocalHttpGet -Url "http://127.0.0.1:18080/" -TimeoutMs 2000
             $apiResp = Invoke-LocalHttpGet -Url "http://127.0.0.1:18080/api/resources" -TimeoutMs 2000
-            if ($rootResp.StatusCode -eq 200 -and ($rootResp.Content -match "LabDeck") -and $apiResp.StatusCode -eq 401) {
+            if ($rootResp.StatusCode -eq 200 -and ($rootResp.Content -match "Manago") -and $apiResp.StatusCode -eq 401) {
                 $smokePass = $true
                 $smokeDetail = "200 (/healthz & /) + 401 (/api/resources)"
             }

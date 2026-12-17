@@ -1,0 +1,33 @@
+[Unit]
+Description=LabDeck Proxmox VE Web Manager
+Documentation=https://github.com/labdeck/labdeck
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=labdeck
+Group=labdeck
+ExecStart=/usr/local/bin/labdeck -config /etc/labdeck/config.yaml
+EnvironmentFile=-/etc/labdeck/env
+Restart=on-failure
+RestartSec=5
+MemoryMax=128M
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=labdeck
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6
+ReadOnlyPaths=/etc/labdeck
+
+[Install]
+WantedBy=multi-user.target

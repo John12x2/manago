@@ -223,7 +223,7 @@
             <div class="m5-warning-content">
               <p class="m5-warning-title">TLS certificate verification is disabled</p>
               <p class="m6-warning-copy">
-                <code>insecure_skip_verify</code> is enabled. LabDeck will not verify the Proxmox VE server certificate. Configure a certificate fingerprint or custom CA bundle in <code>config.yaml</code> for production or untrusted networks.
+                <code>insecure_skip_verify</code> is enabled. Manago will not verify the Proxmox VE server certificate. Configure a certificate fingerprint or custom CA bundle in <code>config.yaml</code> for production or untrusted networks.
               </p>
             </div>
           </div>
@@ -359,7 +359,7 @@
         </div>
         {#if settings}
           <div class="spec-dl-row">
-            <dt>LabDeck version</dt>
+            <dt>Manago version</dt>
             <dd class="mono-val">{settings.version || 'dev'}</dd>
           </div>
           <div class="spec-dl-row">

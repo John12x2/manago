@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import BulkActionBar from './components/BulkActionBar.svelte';
+  import CommandPalette from './components/CommandPalette.svelte';
   import ConfirmDialog from './components/ConfirmDialog.svelte';
   import FilterBar from './components/FilterBar.svelte';
   import GuestCards from './components/GuestCards.svelte';
@@ -9,6 +10,7 @@
   import LoginView from './components/LoginView.svelte';
   import NodeSummaryStrip from './components/NodeSummaryStrip.svelte';
   import SettingsView from './components/SettingsView.svelte';
+  import ShortcutsHelp from './components/ShortcutsHelp.svelte';
   import TasksDrawer from './components/TasksDrawer.svelte';
   import ToastStack from './components/ToastStack.svelte';
   import {
@@ -37,6 +39,8 @@
     type AppRoute,
   } from './lib/routes.ts';
   import { connectEvents } from './lib/sse.ts';
+  import { isEditableTarget } from './lib/focus.ts';
+  import type { CommandAction } from './lib/commands.ts';
   import { applyTheme, getStoredTheme } from './lib/theme.ts';
   import type {
     AuthSession,
@@ -109,10 +113,14 @@
   let drawerOpen = $state(false);
   let drawerTarget = $state<{ node: string; upid: string } | null>(null);
   let drawerRunningCount = $state(0);
+  let paletteOpen = $state(false);
+  let shortcutsOpen = $state(false);
 
   const optimisticMeta = new Map<string, OptimisticMeta>();
   const toastTimers = new Map<string, number>();
   let toastSeq = 0;
+  let pendingPrefixG = false;
+  let prefixGTimer: number | null = null;
 
   let hasReceivedInitial = $derived(snapshot !== null);
   let showAlertBanner = $derived(
@@ -506,6 +514,9 @@
   }
 
   function closeTasksDrawer(): void {
+    clearPrefixG();
+    paletteOpen = false;
+    shortcutsOpen = false;
     drawerOpen = false;
     drawerTarget = null;
     drawerRunningCount = 0;
@@ -573,6 +584,9 @@
     snapshot = null;
     selectedIds = new Set();
     toasts = [];
+    clearPrefixG();
+    paletteOpen = false;
+    shortcutsOpen = false;
     drawerOpen = false;
     drawerTarget = null;
     drawerRunningCount = 0;
@@ -658,6 +672,142 @@
   function handleThemeChange(mode: ThemeMode): void {
     theme = mode;
     applyTheme(mode);
+  }
+
+  function clearPrefixG(): void {
+    pendingPrefixG = false;
+    if (prefixGTimer !== null) {
+      window.clearTimeout(prefixGTimer);
+      prefixGTimer = null;
+    }
+  }
+
+  function armPrefixG(): void {
+    clearPrefixG();
+    pendingPrefixG = true;
+    prefixGTimer = window.setTimeout(() => {
+      pendingPrefixG = false;
+      prefixGTimer = null;
+    }, 800);
+  }
+
+  function focusDashboardSearch(): void {
+    const focusInput = (): void => {
+      const el = document.getElementById('guest-search-input');
+      if (el instanceof HTMLInputElement) {
+        el.focus();
+        el.select();
+      }
+    };
+
+    if (route.kind !== 'dashboard') {
+      navigateToDashboard();
+      void tick().then(focusInput);
+      return;
+    }
+
+    focusInput();
+  }
+
+  function handleCommandExecute(action: CommandAction): void {
+    switch (action.kind) {
+      case 'open_guest':
+        navigateToGuest(action.guest, action.tab ?? 'overview');
+        return;
+      case 'power':
+        handleSinglePowerRequest(action.guest, action.powerAction);
+        return;
+      case 'navigate_dashboard':
+        navigateToDashboard();
+        return;
+      case 'navigate_settings':
+        navigateToSettings();
+        return;
+      case 'open_tasks':
+        openTasksDrawer(null);
+        return;
+      case 'open_shortcuts':
+        shortcutsOpen = true;
+        return;
+      case 'set_theme':
+        handleThemeChange(action.theme);
+        return;
+      case 'sign_out':
+        void handleSignOut();
+        return;
+    }
+  }
+
+  function handleGlobalKeydown(event: KeyboardEvent): void {
+    if (authState !== 'authenticated') {
+      clearPrefixG();
+      return;
+    }
+
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'k') {
+      clearPrefixG();
+      if (pendingConfirm !== null) {
+        return;
+      }
+      event.preventDefault();
+      shortcutsOpen = false;
+      if (drawerOpen) {
+        closeTasksDrawer();
+      }
+      paletteOpen = !paletteOpen;
+      return;
+    }
+
+    if (pendingConfirm !== null || paletteOpen || shortcutsOpen || drawerOpen) {
+      clearPrefixG();
+      return;
+    }
+
+    if (event.ctrlKey || event.metaKey || event.altKey) {
+      clearPrefixG();
+      return;
+    }
+
+    if (isEditableTarget(event.target)) {
+      clearPrefixG();
+      return;
+    }
+
+    if (pendingPrefixG) {
+      const key = event.key.toLowerCase();
+      clearPrefixG();
+      if (key === 'd') {
+        event.preventDefault();
+        navigateToDashboard();
+        return;
+      }
+      if (key === 's') {
+        event.preventDefault();
+        navigateToSettings();
+        return;
+      }
+      if (key === 't') {
+        event.preventDefault();
+        openTasksDrawer(null);
+        return;
+      }
+    }
+
+    if (event.key === '/') {
+      event.preventDefault();
+      focusDashboardSearch();
+      return;
+    }
+
+    if (event.key === '?') {
+      event.preventDefault();
+      shortcutsOpen = true;
+      return;
+    }
+
+    if (event.key.toLowerCase() === 'g' && !event.repeat) {
+      armPrefixG();
+    }
   }
 
   function formatLocalTimestamp(iso: string): string {
@@ -788,6 +938,7 @@
       authController.abort();
       setUnauthorizedHandler(null);
       window.removeEventListener('popstate', handlePopState);
+      clearPrefixG();
       for (const timer of toastTimers.values()) {
         window.clearTimeout(timer);
       }
@@ -796,16 +947,14 @@
   });
 </script>
 
+<svelte:window onkeydown={handleGlobalKeydown} />
+
 {#if authState === 'checking'}
   <div class="m6-checking-shell" role="status" aria-live="polite">
     <div class="m6-checking-card">
       <div class="m6-login-brand">
-        <svg class="brand-emblem m6-login-emblem" width="24" height="24" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-          <rect x="2.5" y="3" width="15" height="3.75" rx="1.25" fill="currentColor" />
-          <rect x="2.5" y="8.125" width="15" height="3.75" rx="1.25" fill="currentColor" fill-opacity="0.72" />
-          <rect x="2.5" y="13.25" width="15" height="3.75" rx="1.25" fill="currentColor" fill-opacity="0.42" />
-        </svg>
-        <span class="m6-checking-title">LabDeck</span>
+        <img class="brand-emblem m6-login-emblem" src="/logo.png" alt="" width="40" height="40" />
+        <span class="m6-checking-title">Manago</span>
       </div>
       <div class="m6-checking-status">
         <span class="m6-spinner m6-spinner-ink" aria-hidden="true"></span>
@@ -819,15 +968,12 @@
   <LoginView notice={authNotice} onSuccess={handleLoginSuccess} />
 {:else}
   <div class="app-shell">
+    <a class="skip-link" href="#main-content">Skip to main content</a>
     <header class="topbar">
       <div class="topbar-brand">
         <div class="brand-row">
-          <svg class="brand-emblem" width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-            <rect x="2.5" y="3" width="15" height="3.75" rx="1.25" fill="currentColor" />
-            <rect x="2.5" y="8.125" width="15" height="3.75" rx="1.25" fill="currentColor" fill-opacity="0.72" />
-            <rect x="2.5" y="13.25" width="15" height="3.75" rx="1.25" fill="currentColor" fill-opacity="0.42" />
-          </svg>
-          <h1 class="app-title">LabDeck</h1>
+          <img class="brand-emblem" src="/logo.png" alt="" width="32" height="32" />
+          <h1 class="app-title">Manago</h1>
           {#if readOnly}
             <span class="badge badge-readonly">Read-only</span>
           {/if}
@@ -870,6 +1016,27 @@
           {/if}
           <span>{streamLabel(streamState)}</span>
         </span>
+
+        <button
+          type="button"
+          class="btn-secondary palette-trigger-btn"
+          aria-label="Open command palette"
+          aria-keyshortcuts="Control+K Meta+K"
+          onclick={() => {
+            shortcutsOpen = false;
+            paletteOpen = true;
+          }}
+        >
+          <svg class="icon-sm" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+            <path
+              fill-rule="evenodd"
+              d="M9 3.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11ZM2 9a7 7 0 1 1 12.452 4.391l3.328 3.329a.75.75 0 1 1-1.06 1.06l-3.329-3.328A7 7 0 0 1 2 9Z"
+              clip-rule="evenodd"
+            />
+          </svg>
+          <span>Commands</span>
+          <kbd class="kbd-chip" aria-hidden="true">Ctrl+K</kbd>
+        </button>
 
         <button
           type="button"
@@ -924,6 +1091,19 @@
 
         <button
           type="button"
+          class="btn-secondary shortcuts-trigger-btn"
+          aria-label="Keyboard shortcuts"
+          aria-keyshortcuts="Shift+/"
+          onclick={() => {
+            paletteOpen = false;
+            shortcutsOpen = true;
+          }}
+        >
+          ?
+        </button>
+
+        <button
+          type="button"
           class="btn-secondary m6-header-btn"
           disabled={signingOut}
           aria-busy={signingOut}
@@ -946,7 +1126,7 @@
       </div>
     </header>
 
-    <main class="dashboard-main">
+    <main id="main-content" class="dashboard-main" tabindex="-1">
       {#if showAlertBanner && snapshot && route.kind !== 'settings'}
         <div class="alert-banner" role="alert">
           <svg class="alert-icon" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
@@ -1059,6 +1239,24 @@
     {/if}
   </main>
 </div>
+
+<CommandPalette
+  open={paletteOpen}
+  guests={allGuests}
+  {readOnly}
+  {theme}
+  onClose={() => {
+    paletteOpen = false;
+  }}
+  onExecute={handleCommandExecute}
+/>
+
+<ShortcutsHelp
+  open={shortcutsOpen}
+  onClose={() => {
+    shortcutsOpen = false;
+  }}
+/>
 
 <ConfirmDialog
   open={pendingConfirm !== null}

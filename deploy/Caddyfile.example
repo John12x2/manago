@@ -1,0 +1,20 @@
+# Caddy reverse-proxy template for LabDeck (LAN / VPN HTTPS termination).
+#
+# In LabDeck's config.yaml, bind locally and enable proxy header / cookie settings:
+#   server:
+#     listen: "127.0.0.1:8080"
+#   auth:
+#     trust_proxy: true
+#     secure_cookie: true
+#
+# Replace "labdeck.lan.example" with your LAN or Tailscale/WireGuard hostname.
+# For internal/self-signed LAN certificates, uncomment "tls internal".
+
+labdeck.lan.example {
+	# tls internal
+
+	reverse_proxy 127.0.0.1:8080 {
+		# Disable response buffering so Server-Sent Events (/api/events) stream immediately.
+		flush_interval -1
+	}
+}

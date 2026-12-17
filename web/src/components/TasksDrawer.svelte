@@ -1,6 +1,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import { fetchTaskLog, fetchTasks, fetchTaskStatus } from '../lib/api.ts';
+  import { trapFocusKeydown } from '../lib/focus.ts';
   import { formatTaskDuration, formatTaskType, formatUnixTimestamp } from '../lib/format.ts';
   import type { TaskItem, TaskLogEntry } from '../lib/types.ts';
 
@@ -13,6 +14,7 @@
 
   let { open, initialTask, onClose, onRunningCountChange }: Props = $props();
 
+  let drawerEl = $state<HTMLElement | null>(null);
   let closeButton = $state<HTMLButtonElement | null>(null);
   let logViewport = $state<HTMLPreElement | null>(null);
 
@@ -125,7 +127,12 @@
     }
     if (event.key === 'Escape') {
       event.preventDefault();
+      event.stopPropagation();
       onClose();
+      return;
+    }
+    if (event.key === 'Tab') {
+      trapFocusKeydown(event, drawerEl);
     }
   }
 
@@ -287,7 +294,7 @@
 
 {#if open}
   <div class="drawer-backdrop" role="presentation" onclick={handleBackdropClick}>
-    <div class="tasks-drawer" role="dialog" aria-modal="true" aria-label="Recent tasks">
+    <div bind:this={drawerEl} class="tasks-drawer" role="dialog" aria-modal="true" aria-label="Recent tasks">
       <header class="drawer-header">
         <div class="drawer-title-group">
           <h2 class="drawer-title">Recent tasks</h2>

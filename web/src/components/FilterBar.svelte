@@ -85,13 +85,18 @@
         />
       </svg>
       <input
+        id="guest-search-input"
         type="search"
         class="control-input search-input"
         aria-label="Search guests"
+        aria-keyshortcuts="/"
         placeholder="Search name, VMID, node, or tag..."
         value={filterState.q}
         oninput={(e) => update('q', e.currentTarget.value)}
       />
+      {#if filterState.q === ''}
+        <kbd class="search-kbd" aria-hidden="true">/</kbd>
+      {/if}
     </div>
 
     <div class="filter-controls-right">

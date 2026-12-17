@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { trapFocusKeydown } from '../lib/focus.ts';
+
   interface Props {
     open: boolean;
     title: string;
@@ -24,6 +26,7 @@
   const titleId = 'confirm-dialog-title';
   const descId = 'confirm-dialog-desc';
 
+  let dialogEl = $state<HTMLDivElement | null>(null);
   let cancelButton = $state<HTMLButtonElement | null>(null);
   let previousFocus: HTMLElement | null = null;
   let wasOpen = false;
@@ -50,7 +53,12 @@
     }
     if (event.key === 'Escape') {
       event.preventDefault();
+      event.stopPropagation();
       onCancel();
+      return;
+    }
+    if (event.key === 'Tab') {
+      trapFocusKeydown(event, dialogEl);
     }
   }
 
@@ -77,6 +85,7 @@
 {#if open}
   <div class="modal-backdrop" role="presentation" onclick={handleBackdropClick}>
     <div
+      bind:this={dialogEl}
       class="modal-dialog"
       role="dialog"
       aria-modal="true"

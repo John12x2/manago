@@ -6,7 +6,7 @@
     "dev": "vite",
     "build": "vite build",
     "check": "svelte-check --tsconfig ./tsconfig.json",
-    "test": "node --test src/lib/format.test.ts src/lib/routes.test.ts"
+    "test": "node --test src/lib/format.test.ts src/lib/routes.test.ts src/lib/commands.test.ts"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^6.2.0",

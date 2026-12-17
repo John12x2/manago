@@ -39,6 +39,9 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm --dir web install --frozen-lockfile
 
+      - name: Run frontend unit tests
+        run: pnpm --dir web run test
+
       - name: Type-check frontend
         run: pnpm --dir web run check
 
@@ -124,10 +127,12 @@ jobs:
           }
           trap cleanup EXIT
 
+          smoke_hash=$(printf '%s\n' "ci-smoke-$(date +%s)-token" | "$smoke_dir/labdeck" hash-password)
+
           start_ms=$(date +%s%3N)
           (
             cd "$smoke_dir"
-            LABDECK_LISTEN="127.0.0.1:18080" ./labdeck >"$smoke_dir/labdeck.log" 2>&1
+            LABDECK_LISTEN="127.0.0.1:18080" LABDECK_AUTH_PASSWORD_HASH="$smoke_hash" ./labdeck >"$smoke_dir/labdeck.log" 2>&1
           ) &
           pid=$!
 
@@ -169,8 +174,14 @@ jobs:
             echo "::error::GET / returned HTTP $root_status (expected 200)"
             exit 1
           fi
-          if ! grep -qiE '<html|LabDeck' "$smoke_dir/index.html"; then
-            echo "::error::GET / response does not contain <html or LabDeck"
+          if ! grep -qiE '<html|Manago' "$smoke_dir/index.html"; then
+            echo "::error::GET / response does not contain <html or Manago"
+            exit 1
+          fi
+
+          api_status=$(curl -sS -o /dev/null -w "%{http_code}" "http://127.0.0.1:18080/api/resources")
+          if [ "$api_status" != "401" ]; then
+            echo "::error::GET /api/resources returned HTTP $api_status (expected 401)"
             exit 1
           fi
 

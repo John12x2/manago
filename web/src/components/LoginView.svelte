@@ -68,12 +68,8 @@
   <main class="m6-login-card" aria-labelledby="login-title">
     <div class="m6-login-header">
       <div class="m6-login-brand">
-        <svg class="brand-emblem m6-login-emblem" width="24" height="24" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-          <rect x="2.5" y="3" width="15" height="3.75" rx="1.25" fill="currentColor" />
-          <rect x="2.5" y="8.125" width="15" height="3.75" rx="1.25" fill="currentColor" fill-opacity="0.72" />
-          <rect x="2.5" y="13.25" width="15" height="3.75" rx="1.25" fill="currentColor" fill-opacity="0.42" />
-        </svg>
-        <h1 id="login-title" class="m6-login-title">LabDeck</h1>
+        <img class="brand-emblem m6-login-emblem" src="/logo.png" alt="" width="40" height="40" />
+        <h1 id="login-title" class="m6-login-title">Manago</h1>
       </div>
       <p class="m6-login-subtitle">Sign in to manage your Proxmox VE lab</p>
     </div>

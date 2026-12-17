@@ -1,0 +1,14 @@
+.git
+.agents
+config.yaml
+.env
+.env.*
+labdeck
+labdeck.exe
+*.exe~
+mockpve
+mockpve.exe
+web/node_modules
+web/dist
+*.test
+coverage.out
