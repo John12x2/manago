@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,9 +21,118 @@ import (
 	"testing/fstest"
 	"time"
 
+	"labdeck/internal/auth"
 	"labdeck/internal/events"
 	"labdeck/internal/proxmox"
 )
+
+const (
+	testAdminUsername = "admin"
+	testAdminPassword = "labdeck-test-password-123"
+)
+
+var (
+	testHashOnce sync.Once
+	testHashVal  string
+	testHashErr  error
+)
+
+func testPasswordHash(t *testing.T) string {
+	t.Helper()
+	testHashOnce.Do(func() {
+		testHashVal, testHashErr = auth.HashPassword(testAdminPassword)
+	})
+	if testHashErr != nil {
+		t.Fatalf("HashPassword: %v", testHashErr)
+	}
+	return testHashVal
+}
+
+type testAuthEnv struct {
+	handler     http.Handler
+	store       *auth.Store
+	rateLimiter *auth.RateLimiter
+	session     *auth.Session
+}
+
+func newTestRouterEnv(t *testing.T, cfg RouterConfig) *testAuthEnv {
+	t.Helper()
+	if cfg.Auth == nil {
+		cfg.Auth = &AuthOptions{
+			Username:     testAdminUsername,
+			PasswordHash: testPasswordHash(t),
+			Store:        auth.NewStore(time.Hour, 24*time.Hour),
+			RateLimiter:  auth.NewRateLimiter(),
+		}
+	} else {
+		if cfg.Auth.Username == "" {
+			cfg.Auth.Username = testAdminUsername
+		}
+		if cfg.Auth.PasswordHash == "" {
+			cfg.Auth.PasswordHash = testPasswordHash(t)
+		}
+		if cfg.Auth.Store == nil {
+			cfg.Auth.Store = auth.NewStore(time.Hour, 24*time.Hour)
+		}
+		if cfg.Auth.RateLimiter == nil {
+			cfg.Auth.RateLimiter = auth.NewRateLimiter()
+		}
+	}
+
+	sess, err := cfg.Auth.Store.Create(cfg.Auth.Username)
+	if err != nil {
+		t.Fatalf("create test session: %v", err)
+	}
+
+	return &testAuthEnv{
+		handler:     NewRouter(cfg),
+		store:       cfg.Auth.Store,
+		rateLimiter: cfg.Auth.RateLimiter,
+		session:     sess,
+	}
+}
+
+func newAuthTestRouter(
+	t *testing.T,
+	staticFS fs.FS,
+	provider EventsProvider,
+	controller ProxmoxController,
+	readOnly bool,
+	logger *slog.Logger,
+) *testAuthEnv {
+	t.Helper()
+	return newTestRouterEnv(t, RouterConfig{
+		StaticFS:   staticFS,
+		Version:    "0.1.0-test",
+		Provider:   provider,
+		Controller: controller,
+		ReadOnly:   readOnly,
+		Logger:     logger,
+	})
+}
+
+func (e *testAuthEnv) newRequest(method, target string, body io.Reader) *http.Request {
+	req := httptest.NewRequest(method, target, body)
+	req.AddCookie(&http.Cookie{
+		Name:  auth.CookieName,
+		Value: e.session.ID,
+	})
+	if !auth.IsSafeMethod(method) {
+		req.Header.Set("Origin", "http://"+req.Host)
+		req.Header.Set(auth.CSRFHeader, e.session.CSRFToken)
+	}
+	return req
+}
+
+func (e *testAuthEnv) doRequest(req *http.Request) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	e.handler.ServeHTTP(rec, req)
+	return rec
+}
+
+func (e *testAuthEnv) do(method, target string, body io.Reader) *httptest.ResponseRecorder {
+	return e.doRequest(e.newRequest(method, target, body))
+}
 
 func testStaticFS() fstest.MapFS {
 	return fstest.MapFS{
@@ -50,7 +161,12 @@ func assertSecurityHeaders(t *testing.T, h http.Header) {
 func TestRouterHealthz(t *testing.T) {
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
-	handler := NewRouter(testStaticFS(), "0.1.0-test", nil, nil, true, logger)
+	handler := NewRouter(RouterConfig{
+		StaticFS: testStaticFS(),
+		Version:  "0.1.0-test",
+		ReadOnly: true,
+		Logger:   logger,
+	})
 
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	req.Header.Set("Authorization", "Bearer super-secret-token")
@@ -90,7 +206,12 @@ func TestRouterHealthz(t *testing.T) {
 
 func TestRouterStaticAndSPA(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	handler := NewRouter(testStaticFS(), "0.1.0-test", nil, nil, true, logger)
+	handler := NewRouter(RouterConfig{
+		StaticFS: testStaticFS(),
+		Version:  "0.1.0-test",
+		ReadOnly: true,
+		Logger:   logger,
+	})
 
 	tests := []struct {
 		name         string
@@ -186,12 +307,10 @@ func TestRouterStaticAndSPA(t *testing.T) {
 
 func TestRouterAPINotFound(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	handler := NewRouter(testStaticFS(), "0.1.0-test", nil, nil, true, logger)
+	env := newAuthTestRouter(t, testStaticFS(), nil, nil, true, logger)
 
-	for _, target := range []string{"/api", "/api/unknown"} {
-		req := httptest.NewRequest(http.MethodGet, target, nil)
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
+	for _, target := range []string{"/api", "/api/", "/api/unknown"} {
+		rec := env.do(http.MethodGet, target, nil)
 
 		if rec.Code != http.StatusNotFound {
 			t.Fatalf("GET %s status = %d, want %d", target, rec.Code, http.StatusNotFound)
@@ -216,7 +335,12 @@ func TestRouterAPINotFound(t *testing.T) {
 
 func TestRouterMissingIndexReturns404(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	handler := NewRouter(fstest.MapFS{}, "0.1.0-test", nil, nil, true, logger)
+	handler := NewRouter(RouterConfig{
+		StaticFS: fstest.MapFS{},
+		Version:  "0.1.0-test",
+		ReadOnly: true,
+		Logger:   logger,
+	})
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	rec := httptest.NewRecorder()
@@ -354,12 +478,11 @@ func copySnapshot(s events.Snapshot) events.Snapshot {
 func TestRouterAPIResources(t *testing.T) {
 	t.Run("nil provider falls back to unconfigured snapshot", func(t *testing.T) {
 		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, nil, true, logger)
+		env := newAuthTestRouter(t, testStaticFS(), nil, nil, true, logger)
 
-		req := httptest.NewRequest(http.MethodGet, "/api/resources", nil)
+		req := env.newRequest(http.MethodGet, "/api/resources", nil)
 		req.Header.Set("Authorization", "PVEAPIToken=user@pve!tok=super-secret-value")
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
+		rec := env.doRequest(req)
 
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET /api/resources status = %d, want %d", rec.Code, http.StatusOK)
@@ -417,11 +540,9 @@ func TestRouterAPIResources(t *testing.T) {
 		})
 
 		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-		handler := NewRouter(testStaticFS(), "0.1.0-test", provider, nil, true, logger)
+		env := newAuthTestRouter(t, testStaticFS(), provider, nil, true, logger)
 
-		req := httptest.NewRequest(http.MethodGet, "/api/resources", nil)
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
+		rec := env.do(http.MethodGet, "/api/resources", nil)
 
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET /api/resources status = %d, want %d", rec.Code, http.StatusOK)
@@ -460,7 +581,7 @@ type sseClient struct {
 	done   chan struct{}
 }
 
-func connectSSEClient(t *testing.T, url string) *sseClient {
+func connectSSEClient(t *testing.T, url string, sessionCookie *http.Cookie) *sseClient {
 	t.Helper()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -468,6 +589,9 @@ func connectSSEClient(t *testing.T, url string) *sseClient {
 	if err != nil {
 		cancel()
 		t.Fatalf("new SSE request: %v", err)
+	}
+	if sessionCookie != nil {
+		req.AddCookie(sessionCookie)
 	}
 
 	httpClient := &http.Client{}
@@ -607,14 +731,22 @@ func TestRouterAPIEventsSSE(t *testing.T) {
 
 	provider := newMockEventsProvider(initial)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	router := newRouterWithKeepalive(testStaticFS(), "0.1.0-test", provider, nil, true, logger, 25*time.Millisecond)
+	env := newTestRouterEnv(t, RouterConfig{
+		StaticFS:          testStaticFS(),
+		Version:           "0.1.0-test",
+		Provider:          provider,
+		ReadOnly:          true,
+		Logger:            logger,
+		KeepaliveInterval: 25 * time.Millisecond,
+	})
 
-	srv := httptest.NewServer(router)
+	srv := httptest.NewServer(env.handler)
 	defer srv.Close()
 
-	c1 := connectSSEClient(t, srv.URL+"/api/events")
+	cookie := &http.Cookie{Name: auth.CookieName, Value: env.session.ID}
+	c1 := connectSSEClient(t, srv.URL+"/api/events", cookie)
 	defer c1.close()
-	c2 := connectSSEClient(t, srv.URL+"/api/events")
+	c2 := connectSSEClient(t, srv.URL+"/api/events", cookie)
 	defer c2.close()
 
 	hasVMID := func(vmid int) func(events.Snapshot) bool {
@@ -718,6 +850,8 @@ type powerCall struct {
 type mockProxmoxController struct {
 	mu                   sync.Mutex
 	baseURL              string
+	versionFn            func(ctx context.Context) (proxmox.VersionInfo, error)
+	clusterResourcesFn   func(ctx context.Context) ([]proxmox.Resource, error)
 	powerCalls           []powerCall
 	powerFn              func(ctx context.Context, node string, guestType proxmox.GuestType, vmid int, action proxmox.PowerAction) (string, error)
 	clusterTasks         []proxmox.ClusterTask
@@ -744,6 +878,26 @@ func (m *mockProxmoxController) BaseURL() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.baseURL
+}
+
+func (m *mockProxmoxController) Version(ctx context.Context) (proxmox.VersionInfo, error) {
+	m.mu.Lock()
+	fn := m.versionFn
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(ctx)
+	}
+	return proxmox.VersionInfo{Version: "8.2.4", Release: "8.2"}, nil
+}
+
+func (m *mockProxmoxController) ClusterResources(ctx context.Context) ([]proxmox.Resource, error) {
+	m.mu.Lock()
+	fn := m.clusterResourcesFn
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(ctx)
+	}
+	return []proxmox.Resource{}, nil
 }
 
 func (m *mockProxmoxController) PowerAction(ctx context.Context, node string, guestType proxmox.GuestType, vmid int, action proxmox.PowerAction) (string, error) {
@@ -961,11 +1115,10 @@ func TestPowerActionEndpoint(t *testing.T) {
 			},
 		}
 
-		handler := NewRouter(testStaticFS(), "0.1.0-test", tracker, ctrl, false, logger)
-		req := httptest.NewRequest(http.MethodPost, "/api/nodes/pve/qemu/100/power", strings.NewReader(`{"action":"start"}`))
+		env := newAuthTestRouter(t, testStaticFS(), tracker, ctrl, false, logger)
+		req := env.newRequest(http.MethodPost, "/api/nodes/pve/qemu/100/power", strings.NewReader(`{"action":"start"}`))
 		req.Header.Set("Content-Type", "application/json")
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
+		rec := env.doRequest(req)
 
 		if rec.Code != http.StatusAccepted {
 			t.Fatalf("status = %d, want %d (body=%s)", rec.Code, http.StatusAccepted, rec.Body.String())
@@ -1003,10 +1156,8 @@ func TestPowerActionEndpoint(t *testing.T) {
 		tracker := newTrackingEventsProvider()
 		ctrl := &mockProxmoxController{}
 
-		handler := NewRouter(testStaticFS(), "0.1.0-test", tracker, ctrl, true, logger)
-		req := httptest.NewRequest(http.MethodPost, "/api/nodes/pve/qemu/100/power", strings.NewReader(`{"action":"stop"}`))
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
+		env := newAuthTestRouter(t, testStaticFS(), tracker, ctrl, true, logger)
+		rec := env.do(http.MethodPost, "/api/nodes/pve/qemu/100/power", strings.NewReader(`{"action":"stop"}`))
 
 		if rec.Code != http.StatusForbidden {
 			t.Fatalf("status = %d, want %d (body=%s)", rec.Code, http.StatusForbidden, rec.Body.String())
@@ -1025,7 +1176,7 @@ func TestPowerActionEndpoint(t *testing.T) {
 	t.Run("validation and malformed JSON cases return 400 with zero controller calls", func(t *testing.T) {
 		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 		ctrl := &mockProxmoxController{}
-		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, false, logger)
+		env := newAuthTestRouter(t, testStaticFS(), nil, ctrl, false, logger)
 
 		cases := []struct {
 			name string
@@ -1044,9 +1195,7 @@ func TestPowerActionEndpoint(t *testing.T) {
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
-				rec := httptest.NewRecorder()
-				handler.ServeHTTP(rec, req)
+				rec := env.do(http.MethodPost, tc.path, strings.NewReader(tc.body))
 
 				if rec.Code != http.StatusBadRequest {
 					t.Fatalf("%s: status = %d, want %d (body=%s)", tc.name, rec.Code, http.StatusBadRequest, rec.Body.String())
@@ -1062,12 +1211,10 @@ func TestPowerActionEndpoint(t *testing.T) {
 	t.Run("oversized JSON returns 413", func(t *testing.T) {
 		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 		ctrl := &mockProxmoxController{}
-		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, false, logger)
+		env := newAuthTestRouter(t, testStaticFS(), nil, ctrl, false, logger)
 
 		oversized := `{"action":"` + strings.Repeat("a", maxJSONBodyBytes+128) + `"}`
-		req := httptest.NewRequest(http.MethodPost, "/api/nodes/pve/qemu/100/power", strings.NewReader(oversized))
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
+		rec := env.do(http.MethodPost, "/api/nodes/pve/qemu/100/power", strings.NewReader(oversized))
 
 		if rec.Code != http.StatusRequestEntityTooLarge {
 			t.Fatalf("status = %d, want %d (body=%s)", rec.Code, http.StatusRequestEntityTooLarge, rec.Body.String())
@@ -1079,11 +1226,9 @@ func TestPowerActionEndpoint(t *testing.T) {
 
 	t.Run("nil controller returns 503", func(t *testing.T) {
 		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, nil, false, logger)
+		env := newAuthTestRouter(t, testStaticFS(), nil, nil, false, logger)
 
-		req := httptest.NewRequest(http.MethodPost, "/api/nodes/pve/qemu/100/power", strings.NewReader(`{"action":"start"}`))
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
+		rec := env.do(http.MethodPost, "/api/nodes/pve/qemu/100/power", strings.NewReader(`{"action":"start"}`))
 
 		if rec.Code != http.StatusServiceUnavailable {
 			t.Fatalf("status = %d, want %d (body=%s)", rec.Code, http.StatusServiceUnavailable, rec.Body.String())
@@ -1114,10 +1259,8 @@ func TestPowerActionEndpoint(t *testing.T) {
 						return "", tc.err
 					},
 				}
-				handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, false, logger)
-				req := httptest.NewRequest(http.MethodPost, "/api/nodes/pve/qemu/100/power", strings.NewReader(`{"action":"start"}`))
-				rec := httptest.NewRecorder()
-				handler.ServeHTTP(rec, req)
+				env := newAuthTestRouter(t, testStaticFS(), nil, ctrl, false, logger)
+				rec := env.do(http.MethodPost, "/api/nodes/pve/qemu/100/power", strings.NewReader(`{"action":"start"}`))
 
 				if rec.Code != tc.wantStatus {
 					t.Fatalf("status = %d, want %d (body=%s)", rec.Code, tc.wantStatus, rec.Body.String())
@@ -1159,7 +1302,7 @@ func TestBulkPowerEndpoint(t *testing.T) {
 			},
 		}
 
-		handler := NewRouter(testStaticFS(), "0.1.0-test", tracker, ctrl, false, logger)
+		env := newAuthTestRouter(t, testStaticFS(), tracker, ctrl, false, logger)
 		payload := `{"action":"shutdown","targets":[
 			{"node":"pve","type":"qemu","vmid":100},
 			{"node":"pve","type":"lxc","vmid":101},
@@ -1169,9 +1312,7 @@ func TestBulkPowerEndpoint(t *testing.T) {
 			{"node":"pve","type":"qemu","vmid":105},
 			{"node":"pve","type":"lxc","vmid":106}
 		]}`
-		req := httptest.NewRequest(http.MethodPost, "/api/bulk/power", strings.NewReader(payload))
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
+		rec := env.do(http.MethodPost, "/api/bulk/power", strings.NewReader(payload))
 
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, want %d (body=%s)", rec.Code, http.StatusOK, rec.Body.String())
@@ -1222,11 +1363,9 @@ func TestBulkPowerEndpoint(t *testing.T) {
 		var logBuf bytes.Buffer
 		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
 		ctrl := &mockProxmoxController{}
-		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
+		env := newAuthTestRouter(t, testStaticFS(), nil, ctrl, true, logger)
 
-		req := httptest.NewRequest(http.MethodPost, "/api/bulk/power", strings.NewReader(`{"action":"start","targets":[{"node":"pve","type":"qemu","vmid":100}]}`))
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
+		rec := env.do(http.MethodPost, "/api/bulk/power", strings.NewReader(`{"action":"start","targets":[{"node":"pve","type":"qemu","vmid":100}]}`))
 
 		if rec.Code != http.StatusForbidden {
 			t.Fatalf("status = %d, want %d", rec.Code, http.StatusForbidden)
@@ -1242,7 +1381,7 @@ func TestBulkPowerEndpoint(t *testing.T) {
 	t.Run("rejects empty targets, >100 targets, and invalid target upfront", func(t *testing.T) {
 		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 		ctrl := &mockProxmoxController{}
-		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, false, logger)
+		env := newAuthTestRouter(t, testStaticFS(), nil, ctrl, false, logger)
 
 		tooManyTargets := make([]bulkPowerTarget, maxBulkTargets+1)
 		for i := range tooManyTargets {
@@ -1266,9 +1405,7 @@ func TestBulkPowerEndpoint(t *testing.T) {
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				req := httptest.NewRequest(http.MethodPost, "/api/bulk/power", strings.NewReader(tc.body))
-				rec := httptest.NewRecorder()
-				handler.ServeHTTP(rec, req)
+				rec := env.do(http.MethodPost, "/api/bulk/power", strings.NewReader(tc.body))
 
 				if rec.Code != http.StatusBadRequest {
 					t.Fatalf("%s: status = %d, want %d (body=%s)", tc.name, rec.Code, http.StatusBadRequest, rec.Body.String())
@@ -1283,11 +1420,9 @@ func TestBulkPowerEndpoint(t *testing.T) {
 
 	t.Run("nil controller returns 503", func(t *testing.T) {
 		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, nil, false, logger)
+		env := newAuthTestRouter(t, testStaticFS(), nil, nil, false, logger)
 
-		req := httptest.NewRequest(http.MethodPost, "/api/bulk/power", strings.NewReader(`{"action":"start","targets":[{"node":"pve","type":"qemu","vmid":100}]}`))
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
+		rec := env.do(http.MethodPost, "/api/bulk/power", strings.NewReader(`{"action":"start","targets":[{"node":"pve","type":"qemu","vmid":100}]}`))
 
 		if rec.Code != http.StatusServiceUnavailable {
 			t.Fatalf("status = %d, want %d", rec.Code, http.StatusServiceUnavailable)
@@ -1298,11 +1433,9 @@ func TestBulkPowerEndpoint(t *testing.T) {
 func TestTasksEndpoints(t *testing.T) {
 	t.Run("GET /api/tasks returns empty slice when controller is nil", func(t *testing.T) {
 		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, nil, true, logger)
+		env := newAuthTestRouter(t, testStaticFS(), nil, nil, true, logger)
 
-		req := httptest.NewRequest(http.MethodGet, "/api/tasks", nil)
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
+		rec := env.do(http.MethodGet, "/api/tasks", nil)
 
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
@@ -1361,11 +1494,9 @@ func TestTasksEndpoints(t *testing.T) {
 
 		ctrl := &mockProxmoxController{clusterTasks: tasks}
 		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
+		env := newAuthTestRouter(t, testStaticFS(), nil, ctrl, true, logger)
 
-		req := httptest.NewRequest(http.MethodGet, "/api/tasks", nil)
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
+		rec := env.do(http.MethodGet, "/api/tasks", nil)
 
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
@@ -1432,12 +1563,10 @@ func TestTasksEndpoints(t *testing.T) {
 		}
 
 		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
+		env := newAuthTestRouter(t, testStaticFS(), nil, ctrl, true, logger)
 
 		// Status with %3A encoded UPID
-		statusReq := httptest.NewRequest(http.MethodGet, "/api/nodes/pve/tasks/"+encodedUPID+"/status", nil)
-		statusRec := httptest.NewRecorder()
-		handler.ServeHTTP(statusRec, statusReq)
+		statusRec := env.do(http.MethodGet, "/api/nodes/pve/tasks/"+encodedUPID+"/status", nil)
 
 		if statusRec.Code != http.StatusOK {
 			t.Fatalf("GET status = %d, want %d (body=%s)", statusRec.Code, http.StatusOK, statusRec.Body.String())
@@ -1455,17 +1584,13 @@ func TestTasksEndpoints(t *testing.T) {
 
 		// Status with unencoded colons in UPID
 		gotStatusUPID = ""
-		rawStatusReq := httptest.NewRequest(http.MethodGet, "/api/nodes/pve/tasks/"+rawUPID+"/status", nil)
-		rawStatusRec := httptest.NewRecorder()
-		handler.ServeHTTP(rawStatusRec, rawStatusReq)
+		rawStatusRec := env.do(http.MethodGet, "/api/nodes/pve/tasks/"+rawUPID+"/status", nil)
 		if rawStatusRec.Code != http.StatusOK || gotStatusUPID != rawUPID {
 			t.Fatalf("GET raw UPID status = %d, gotUPID=%q", rawStatusRec.Code, gotStatusUPID)
 		}
 
 		// Log with %3A encoded UPID and default start/limit
-		logReq := httptest.NewRequest(http.MethodGet, "/api/nodes/pve/tasks/"+encodedUPID+"/log", nil)
-		logRec := httptest.NewRecorder()
-		handler.ServeHTTP(logRec, logReq)
+		logRec := env.do(http.MethodGet, "/api/nodes/pve/tasks/"+encodedUPID+"/log", nil)
 
 		if logRec.Code != http.StatusOK {
 			t.Fatalf("GET log = %d, want %d (body=%s)", logRec.Code, http.StatusOK, logRec.Body.String())
@@ -1475,9 +1600,7 @@ func TestTasksEndpoints(t *testing.T) {
 		}
 
 		// Log with explicit start & limit
-		logReq2 := httptest.NewRequest(http.MethodGet, "/api/nodes/pve/tasks/"+encodedUPID+"/log?start=10&limit=250", nil)
-		logRec2 := httptest.NewRecorder()
-		handler.ServeHTTP(logRec2, logReq2)
+		logRec2 := env.do(http.MethodGet, "/api/nodes/pve/tasks/"+encodedUPID+"/log?start=10&limit=250", nil)
 
 		if logRec2.Code != http.StatusOK {
 			t.Fatalf("GET log2 = %d, want %d", logRec2.Code, http.StatusOK)
@@ -1498,9 +1621,7 @@ func TestTasksEndpoints(t *testing.T) {
 			fmt.Sprintf("/api/nodes/pve/tasks/%s/log?limit=%d", encodedUPID, maxTaskLogLimit+1),
 		}
 		for _, p := range badPaths {
-			req := httptest.NewRequest(http.MethodGet, p, nil)
-			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, req)
+			rec := env.do(http.MethodGet, p, nil)
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("GET %s status = %d, want %d (body=%s)", p, rec.Code, http.StatusBadRequest, rec.Body.String())
 			}
@@ -1511,14 +1632,12 @@ func TestTasksEndpoints(t *testing.T) {
 		const rawUPID = "UPID:pve:00001234:00005678:65789ABC:qmstart:100:user@pve!tok:"
 		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-		nilCtrlHandler := NewRouter(testStaticFS(), "0.1.0-test", nil, nil, true, logger)
+		nilCtrlEnv := newAuthTestRouter(t, testStaticFS(), nil, nil, true, logger)
 		for _, p := range []string{
 			"/api/nodes/pve/tasks/" + url.PathEscape(rawUPID) + "/status",
 			"/api/nodes/pve/tasks/" + url.PathEscape(rawUPID) + "/log",
 		} {
-			req := httptest.NewRequest(http.MethodGet, p, nil)
-			rec := httptest.NewRecorder()
-			nilCtrlHandler.ServeHTTP(rec, req)
+			rec := nilCtrlEnv.do(http.MethodGet, p, nil)
 			if rec.Code != http.StatusServiceUnavailable {
 				t.Fatalf("GET %s status = %d, want %d", p, rec.Code, http.StatusServiceUnavailable)
 			}
@@ -1533,25 +1652,19 @@ func TestTasksEndpoints(t *testing.T) {
 				return nil, nil
 			},
 		}
-		errHandler := NewRouter(testStaticFS(), "0.1.0-test", nil, errCtrl, true, logger)
+		errEnv := newAuthTestRouter(t, testStaticFS(), nil, errCtrl, true, logger)
 
-		reqTasks := httptest.NewRequest(http.MethodGet, "/api/tasks", nil)
-		recTasks := httptest.NewRecorder()
-		errHandler.ServeHTTP(recTasks, reqTasks)
+		recTasks := errEnv.do(http.MethodGet, "/api/tasks", nil)
 		if recTasks.Code != http.StatusServiceUnavailable {
 			t.Fatalf("GET /api/tasks error status = %d, want %d", recTasks.Code, http.StatusServiceUnavailable)
 		}
 
-		reqStatus := httptest.NewRequest(http.MethodGet, "/api/nodes/pve/tasks/"+url.PathEscape(rawUPID)+"/status", nil)
-		recStatus := httptest.NewRecorder()
-		errHandler.ServeHTTP(recStatus, reqStatus)
+		recStatus := errEnv.do(http.MethodGet, "/api/nodes/pve/tasks/"+url.PathEscape(rawUPID)+"/status", nil)
 		if recStatus.Code != http.StatusNotFound {
 			t.Fatalf("GET status not found = %d, want %d", recStatus.Code, http.StatusNotFound)
 		}
 
-		reqLog := httptest.NewRequest(http.MethodGet, "/api/nodes/pve/tasks/"+url.PathEscape(rawUPID)+"/log", nil)
-		recLog := httptest.NewRecorder()
-		errHandler.ServeHTTP(recLog, reqLog)
+		recLog := errEnv.do(http.MethodGet, "/api/nodes/pve/tasks/"+url.PathEscape(rawUPID)+"/log", nil)
 		if recLog.Code != http.StatusOK || strings.TrimSpace(recLog.Body.String()) != `{"lines":[]}` {
 			t.Fatalf("GET empty log = %d body=%s, want 200 {\"lines\":[]}", recLog.Code, recLog.Body.String())
 		}
@@ -1607,11 +1720,9 @@ func TestTasksEndpoints(t *testing.T) {
 
 		ctrl := &mockProxmoxController{clusterTasks: tasks}
 		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
+		env := newAuthTestRouter(t, testStaticFS(), nil, ctrl, true, logger)
 
-		req := httptest.NewRequest(http.MethodGet, "/api/tasks?node=pve&vmid=100", nil)
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
+		rec := env.do(http.MethodGet, "/api/tasks?node=pve&vmid=100", nil)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET /api/tasks?node=pve&vmid=100 status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
 		}
@@ -1627,9 +1738,7 @@ func TestTasksEndpoints(t *testing.T) {
 		}
 
 		// No matches returns non-nil empty tasks array.
-		emptyReq := httptest.NewRequest(http.MethodGet, "/api/tasks?node=pve&vmid=999", nil)
-		emptyRec := httptest.NewRecorder()
-		handler.ServeHTTP(emptyRec, emptyReq)
+		emptyRec := env.do(http.MethodGet, "/api/tasks?node=pve&vmid=999", nil)
 		if emptyRec.Code != http.StatusOK || strings.TrimSpace(emptyRec.Body.String()) != `{"tasks":[]}` {
 			t.Fatalf("GET empty filtered tasks = %d %s, want 200 {\"tasks\":[]}", emptyRec.Code, emptyRec.Body.String())
 		}
@@ -1641,9 +1750,7 @@ func TestTasksEndpoints(t *testing.T) {
 			"/api/tasks?vmid=99",
 			"/api/tasks?vmid=abc",
 		} {
-			badReq := httptest.NewRequest(http.MethodGet, badQuery, nil)
-			badRec := httptest.NewRecorder()
-			handler.ServeHTTP(badRec, badReq)
+			badRec := env.do(http.MethodGet, badQuery, nil)
 			if badRec.Code != http.StatusBadRequest {
 				t.Fatalf("GET %s status = %d, want 400 (body=%s)", badQuery, badRec.Code, badRec.Body.String())
 			}
@@ -1719,10 +1826,8 @@ func TestGuestDetailEndpoint(t *testing.T) {
 			},
 		}
 
-		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
-		req := httptest.NewRequest(http.MethodGet, "/api/nodes/pve/qemu/100/detail", nil)
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
+		env := newAuthTestRouter(t, testStaticFS(), nil, ctrl, true, logger)
+		rec := env.do(http.MethodGet, "/api/nodes/pve/qemu/100/detail", nil)
 
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
@@ -1784,10 +1889,8 @@ func TestGuestDetailEndpoint(t *testing.T) {
 				return nil, fmt.Errorf("%w: QEMU guest agent is not running", proxmox.ErrUpstream)
 			},
 		}
-		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
-		req := httptest.NewRequest(http.MethodGet, "/api/nodes/pve/qemu/100/detail", nil)
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
+		env := newAuthTestRouter(t, testStaticFS(), nil, ctrl, true, logger)
+		rec := env.do(http.MethodGet, "/api/nodes/pve/qemu/100/detail", nil)
 
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200", rec.Code)
@@ -1813,10 +1916,8 @@ func TestGuestDetailEndpoint(t *testing.T) {
 				return nil, proxmox.ErrForbidden
 			},
 		}
-		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
-		req := httptest.NewRequest(http.MethodGet, "/api/nodes/pve/qemu/100/detail", nil)
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
+		env := newAuthTestRouter(t, testStaticFS(), nil, ctrl, true, logger)
+		rec := env.do(http.MethodGet, "/api/nodes/pve/qemu/100/detail", nil)
 
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200", rec.Code)
@@ -1841,10 +1942,8 @@ func TestGuestDetailEndpoint(t *testing.T) {
 				return nil, nil
 			},
 		}
-		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
-		req := httptest.NewRequest(http.MethodGet, "/api/nodes/pve/qemu/100/detail", nil)
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
+		env := newAuthTestRouter(t, testStaticFS(), nil, ctrl, true, logger)
+		rec := env.do(http.MethodGet, "/api/nodes/pve/qemu/100/detail", nil)
 
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200", rec.Code)
@@ -1878,10 +1977,8 @@ func TestGuestDetailEndpoint(t *testing.T) {
 				}, nil
 			},
 		}
-		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
-		req := httptest.NewRequest(http.MethodGet, "/api/nodes/pve/lxc/200/detail", nil)
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
+		env := newAuthTestRouter(t, testStaticFS(), nil, ctrl, true, logger)
+		rec := env.do(http.MethodGet, "/api/nodes/pve/lxc/200/detail", nil)
 
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200", rec.Code)
@@ -1911,10 +2008,8 @@ func TestGuestDetailEndpoint(t *testing.T) {
 				}, nil
 			},
 		}
-		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
-		req := httptest.NewRequest(http.MethodGet, "/api/nodes/pve/lxc/200/detail", nil)
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
+		env := newAuthTestRouter(t, testStaticFS(), nil, ctrl, true, logger)
+		rec := env.do(http.MethodGet, "/api/nodes/pve/lxc/200/detail", nil)
 
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200", rec.Code)
@@ -1945,10 +2040,8 @@ func TestGuestDetailEndpoint(t *testing.T) {
 				}, nil
 			},
 		}
-		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
-		req := httptest.NewRequest(http.MethodGet, "/api/nodes/pve/lxc/201/detail", nil)
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
+		env := newAuthTestRouter(t, testStaticFS(), nil, ctrl, true, logger)
+		rec := env.do(http.MethodGet, "/api/nodes/pve/lxc/201/detail", nil)
 
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200", rec.Code)
@@ -1964,7 +2057,7 @@ func TestGuestDetailEndpoint(t *testing.T) {
 
 	t.Run("validation and error mapping", func(t *testing.T) {
 		ctrl := &mockProxmoxController{}
-		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
+		env := newAuthTestRouter(t, testStaticFS(), nil, ctrl, true, logger)
 
 		for _, badPath := range []string{
 			"/api/nodes/-bad/qemu/100/detail",
@@ -1972,18 +2065,14 @@ func TestGuestDetailEndpoint(t *testing.T) {
 			"/api/nodes/pve/qemu/0100/detail",
 			"/api/nodes/pve/qemu/99/detail",
 		} {
-			req := httptest.NewRequest(http.MethodGet, badPath, nil)
-			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, req)
+			rec := env.do(http.MethodGet, badPath, nil)
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("GET %s status = %d, want 400", badPath, rec.Code)
 			}
 		}
 
-		nilHandler := NewRouter(testStaticFS(), "0.1.0-test", nil, nil, true, logger)
-		nilReq := httptest.NewRequest(http.MethodGet, "/api/nodes/pve/qemu/100/detail", nil)
-		nilRec := httptest.NewRecorder()
-		nilHandler.ServeHTTP(nilRec, nilReq)
+		nilEnv := newAuthTestRouter(t, testStaticFS(), nil, nil, true, logger)
+		nilRec := nilEnv.do(http.MethodGet, "/api/nodes/pve/qemu/100/detail", nil)
 		if nilRec.Code != http.StatusServiceUnavailable {
 			t.Fatalf("nil controller status = %d, want 503", nilRec.Code)
 		}
@@ -1993,8 +2082,7 @@ func TestGuestDetailEndpoint(t *testing.T) {
 				return proxmox.GuestStatus{}, proxmox.ErrNotFound
 			},
 		}
-		nfRec := httptest.NewRecorder()
-		NewRouter(testStaticFS(), "0.1.0-test", nil, notFoundCtrl, true, logger).ServeHTTP(nfRec, httptest.NewRequest(http.MethodGet, "/api/nodes/pve/qemu/100/detail", nil))
+		nfRec := newAuthTestRouter(t, testStaticFS(), nil, notFoundCtrl, true, logger).do(http.MethodGet, "/api/nodes/pve/qemu/100/detail", nil)
 		if nfRec.Code != http.StatusNotFound {
 			t.Fatalf("404 error mapping status = %d, want 404", nfRec.Code)
 		}
@@ -2004,8 +2092,7 @@ func TestGuestDetailEndpoint(t *testing.T) {
 				return proxmox.GuestConfig{}, fmt.Errorf("%w: PVEAPIToken=secret-body", proxmox.ErrUpstream)
 			},
 		}
-		upRec := httptest.NewRecorder()
-		NewRouter(testStaticFS(), "0.1.0-test", nil, upstreamCtrl, true, logger).ServeHTTP(upRec, httptest.NewRequest(http.MethodGet, "/api/nodes/pve/qemu/100/detail", nil))
+		upRec := newAuthTestRouter(t, testStaticFS(), nil, upstreamCtrl, true, logger).do(http.MethodGet, "/api/nodes/pve/qemu/100/detail", nil)
 		if upRec.Code != http.StatusBadGateway {
 			t.Fatalf("502 error mapping status = %d, want 502", upRec.Code)
 		}
@@ -2035,12 +2122,10 @@ func TestGuestRRDEndpoint(t *testing.T) {
 			},
 		}
 
-		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
+		env := newAuthTestRouter(t, testStaticFS(), nil, ctrl, true, logger)
 
 		// Default (omitted timeframe -> hour)
-		reqDefault := httptest.NewRequest(http.MethodGet, "/api/nodes/pve/qemu/100/rrddata", nil)
-		recDefault := httptest.NewRecorder()
-		handler.ServeHTTP(recDefault, reqDefault)
+		recDefault := env.do(http.MethodGet, "/api/nodes/pve/qemu/100/rrddata", nil)
 		if recDefault.Code != http.StatusOK {
 			t.Fatalf("default rrddata status = %d, want 200 (body=%s)", recDefault.Code, recDefault.Body.String())
 		}
@@ -2057,9 +2142,7 @@ func TestGuestRRDEndpoint(t *testing.T) {
 
 		// Explicit timeframe=hour and timeframe=day
 		for _, tf := range []string{"hour", "day"} {
-			req := httptest.NewRequest(http.MethodGet, "/api/nodes/pve/qemu/100/rrddata?timeframe="+tf, nil)
-			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, req)
+			rec := env.do(http.MethodGet, "/api/nodes/pve/qemu/100/rrddata?timeframe="+tf, nil)
 			if rec.Code != http.StatusOK {
 				t.Fatalf("timeframe=%s status = %d, want 200", tf, rec.Code)
 			}
@@ -2079,7 +2162,7 @@ func TestGuestRRDEndpoint(t *testing.T) {
 
 	t.Run("invalid timeframe and path params return 400", func(t *testing.T) {
 		ctrl := &mockProxmoxController{}
-		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
+		env := newAuthTestRouter(t, testStaticFS(), nil, ctrl, true, logger)
 
 		for _, badURL := range []string{
 			"/api/nodes/pve/qemu/100/rrddata?timeframe=week",
@@ -2088,9 +2171,7 @@ func TestGuestRRDEndpoint(t *testing.T) {
 			"/api/nodes/pve/bad/100/rrddata?timeframe=hour",
 			"/api/nodes/pve/qemu/0100/rrddata?timeframe=hour",
 		} {
-			req := httptest.NewRequest(http.MethodGet, badURL, nil)
-			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, req)
+			rec := env.do(http.MethodGet, badURL, nil)
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("GET %s status = %d, want 400", badURL, rec.Code)
 			}
@@ -2115,10 +2196,8 @@ func TestSnapshotsEndpoints(t *testing.T) {
 			},
 		}
 
-		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
-		req := httptest.NewRequest(http.MethodGet, "/api/nodes/pve/qemu/100/snapshots", nil)
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
+		env := newAuthTestRouter(t, testStaticFS(), nil, ctrl, true, logger)
+		rec := env.do(http.MethodGet, "/api/nodes/pve/qemu/100/snapshots", nil)
 
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET /snapshots status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
@@ -2152,11 +2231,9 @@ func TestSnapshotsEndpoints(t *testing.T) {
 	t.Run("GET /snapshots returns empty slice, handles invalid paths and nil controller", func(t *testing.T) {
 		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 		ctrl := &mockProxmoxController{}
-		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
+		env := newAuthTestRouter(t, testStaticFS(), nil, ctrl, true, logger)
 
-		emptyReq := httptest.NewRequest(http.MethodGet, "/api/nodes/pve/lxc/200/snapshots", nil)
-		emptyRec := httptest.NewRecorder()
-		handler.ServeHTTP(emptyRec, emptyReq)
+		emptyRec := env.do(http.MethodGet, "/api/nodes/pve/lxc/200/snapshots", nil)
 		if emptyRec.Code != http.StatusOK || strings.TrimSpace(emptyRec.Body.String()) != `{"snapshots":[]}` {
 			t.Fatalf("empty snapshots = %d %s, want 200 {\"snapshots\":[]}", emptyRec.Code, emptyRec.Body.String())
 		}
@@ -2167,17 +2244,14 @@ func TestSnapshotsEndpoints(t *testing.T) {
 			"/api/nodes/pve/qemu/0100/snapshots",
 			"/api/nodes/pve/qemu/99/snapshots",
 		} {
-			req := httptest.NewRequest(http.MethodGet, badPath, nil)
-			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, req)
+			rec := env.do(http.MethodGet, badPath, nil)
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("GET %s status = %d, want 400", badPath, rec.Code)
 			}
 		}
 
-		nilHandler := NewRouter(testStaticFS(), "0.1.0-test", nil, nil, true, logger)
-		nilRec := httptest.NewRecorder()
-		nilHandler.ServeHTTP(nilRec, httptest.NewRequest(http.MethodGet, "/api/nodes/pve/qemu/100/snapshots", nil))
+		nilEnv := newAuthTestRouter(t, testStaticFS(), nil, nil, true, logger)
+		nilRec := nilEnv.do(http.MethodGet, "/api/nodes/pve/qemu/100/snapshots", nil)
 		if nilRec.Code != http.StatusServiceUnavailable {
 			t.Fatalf("nil controller status = %d, want 503", nilRec.Code)
 		}
@@ -2198,12 +2272,10 @@ func TestSnapshotsEndpoints(t *testing.T) {
 			},
 		}
 
-		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, false, logger)
+		env := newAuthTestRouter(t, testStaticFS(), nil, ctrl, false, logger)
 
 		// QEMU with vmstate: true
-		qemuReq := httptest.NewRequest(http.MethodPost, "/api/nodes/pve/qemu/100/snapshots", strings.NewReader(`{"name":"pre_upgrade","description":"Before apt upgrade","vmstate":true}`))
-		qemuRec := httptest.NewRecorder()
-		handler.ServeHTTP(qemuRec, qemuReq)
+		qemuRec := env.do(http.MethodPost, "/api/nodes/pve/qemu/100/snapshots", strings.NewReader(`{"name":"pre_upgrade","description":"Before apt upgrade","vmstate":true}`))
 
 		if qemuRec.Code != http.StatusAccepted {
 			t.Fatalf("POST QEMU snapshot status = %d, want 202 (body=%s)", qemuRec.Code, qemuRec.Body.String())
@@ -2217,9 +2289,7 @@ func TestSnapshotsEndpoints(t *testing.T) {
 		}
 
 		// LXC with vmstate: true -> must force vmstate=false
-		lxcReq := httptest.NewRequest(http.MethodPost, "/api/nodes/pve/lxc/200/snapshots", strings.NewReader(`{"name":"lxc_snap","description":"ct backup","vmstate":true}`))
-		lxcRec := httptest.NewRecorder()
-		handler.ServeHTTP(lxcRec, lxcReq)
+		lxcRec := env.do(http.MethodPost, "/api/nodes/pve/lxc/200/snapshots", strings.NewReader(`{"name":"lxc_snap","description":"ct backup","vmstate":true}`))
 
 		if lxcRec.Code != http.StatusAccepted {
 			t.Fatalf("POST LXC snapshot status = %d, want 202 (body=%s)", lxcRec.Code, lxcRec.Body.String())
@@ -2246,7 +2316,7 @@ func TestSnapshotsEndpoints(t *testing.T) {
 		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
 		ctrl := &mockProxmoxController{}
 
-		rwHandler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, false, logger)
+		rwEnv := newAuthTestRouter(t, testStaticFS(), nil, ctrl, false, logger)
 		longDesc := strings.Repeat("a", 513)
 
 		cases := []struct {
@@ -2268,9 +2338,7 @@ func TestSnapshotsEndpoints(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
-				rec := httptest.NewRecorder()
-				rwHandler.ServeHTTP(rec, req)
+				rec := rwEnv.do(http.MethodPost, tc.path, strings.NewReader(tc.body))
 				if rec.Code != http.StatusBadRequest {
 					t.Fatalf("%s: status = %d, want 400 (body=%s)", tc.name, rec.Code, rec.Body.String())
 				}
@@ -2281,10 +2349,8 @@ func TestSnapshotsEndpoints(t *testing.T) {
 		}
 
 		// Read-only mode blocks with 403
-		roHandler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
-		roReq := httptest.NewRequest(http.MethodPost, "/api/nodes/pve/qemu/100/snapshots", strings.NewReader(`{"name":"valid_snap"}`))
-		roRec := httptest.NewRecorder()
-		roHandler.ServeHTTP(roRec, roReq)
+		roEnv := newAuthTestRouter(t, testStaticFS(), nil, ctrl, true, logger)
+		roRec := roEnv.do(http.MethodPost, "/api/nodes/pve/qemu/100/snapshots", strings.NewReader(`{"name":"valid_snap"}`))
 		if roRec.Code != http.StatusForbidden {
 			t.Fatalf("read-only POST /snapshots status = %d, want 403", roRec.Code)
 		}
@@ -2317,12 +2383,10 @@ func TestSnapshotsEndpoints(t *testing.T) {
 			},
 		}
 
-		rwHandler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, false, logger)
+		rwEnv := newAuthTestRouter(t, testStaticFS(), nil, ctrl, false, logger)
 
 		// Rollback 202
-		rbReq := httptest.NewRequest(http.MethodPost, "/api/nodes/pve/qemu/100/snapshots/snap-1/rollback", nil)
-		rbRec := httptest.NewRecorder()
-		rwHandler.ServeHTTP(rbRec, rbReq)
+		rbRec := rwEnv.do(http.MethodPost, "/api/nodes/pve/qemu/100/snapshots/snap-1/rollback", nil)
 		if rbRec.Code != http.StatusAccepted {
 			t.Fatalf("POST rollback status = %d, want 202 (body=%s)", rbRec.Code, rbRec.Body.String())
 		}
@@ -2335,9 +2399,7 @@ func TestSnapshotsEndpoints(t *testing.T) {
 		}
 
 		// Delete 202
-		delReq := httptest.NewRequest(http.MethodDelete, "/api/nodes/pve/lxc/200/snapshots/snap_2", nil)
-		delRec := httptest.NewRecorder()
-		rwHandler.ServeHTTP(delRec, delReq)
+		delRec := rwEnv.do(http.MethodDelete, "/api/nodes/pve/lxc/200/snapshots/snap_2", nil)
 		if delRec.Code != http.StatusAccepted {
 			t.Fatalf("DELETE snapshot status = %d, want 202 (body=%s)", delRec.Code, delRec.Body.String())
 		}
@@ -2367,9 +2429,7 @@ func TestSnapshotsEndpoints(t *testing.T) {
 		}
 		beforeCalls := ctrl.SnapshotWriteCallCount()
 		for _, bc := range badCalls {
-			req := httptest.NewRequest(bc.method, bc.path, nil)
-			rec := httptest.NewRecorder()
-			rwHandler.ServeHTTP(rec, req)
+			rec := rwEnv.do(bc.method, bc.path, nil)
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("%s %s status = %d, want 400 (body=%s)", bc.method, bc.path, rec.Code, rec.Body.String())
 			}
@@ -2379,7 +2439,7 @@ func TestSnapshotsEndpoints(t *testing.T) {
 		}
 
 		// Read-only blocks both rollback & delete with 403
-		roHandler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
+		roEnv := newAuthTestRouter(t, testStaticFS(), nil, ctrl, true, logger)
 		for _, tc := range []struct {
 			method string
 			path   string
@@ -2387,9 +2447,7 @@ func TestSnapshotsEndpoints(t *testing.T) {
 			{http.MethodPost, "/api/nodes/pve/qemu/100/snapshots/snap-1/rollback"},
 			{http.MethodDelete, "/api/nodes/pve/qemu/100/snapshots/snap-1"},
 		} {
-			req := httptest.NewRequest(tc.method, tc.path, nil)
-			rec := httptest.NewRecorder()
-			roHandler.ServeHTTP(rec, req)
+			rec := roEnv.do(tc.method, tc.path, nil)
 			if rec.Code != http.StatusForbidden {
 				t.Fatalf("read-only %s %s status = %d, want 403", tc.method, tc.path, rec.Code)
 			}
@@ -2399,7 +2457,7 @@ func TestSnapshotsEndpoints(t *testing.T) {
 		}
 
 		// Nil controller returns 503
-		nilHandler := NewRouter(testStaticFS(), "0.1.0-test", nil, nil, false, logger)
+		nilEnv := newAuthTestRouter(t, testStaticFS(), nil, nil, false, logger)
 		for _, tc := range []struct {
 			method string
 			path   string
@@ -2407,9 +2465,7 @@ func TestSnapshotsEndpoints(t *testing.T) {
 			{http.MethodPost, "/api/nodes/pve/qemu/100/snapshots/snap-1/rollback"},
 			{http.MethodDelete, "/api/nodes/pve/qemu/100/snapshots/snap-1"},
 		} {
-			req := httptest.NewRequest(tc.method, tc.path, nil)
-			rec := httptest.NewRecorder()
-			nilHandler.ServeHTTP(rec, req)
+			rec := nilEnv.do(tc.method, tc.path, nil)
 			if rec.Code != http.StatusServiceUnavailable {
 				t.Fatalf("nil controller %s %s status = %d, want 503", tc.method, tc.path, rec.Code)
 			}
@@ -2453,10 +2509,8 @@ func TestBackupsEndpoints(t *testing.T) {
 			},
 		}
 
-		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
-		req := httptest.NewRequest(http.MethodGet, "/api/nodes/pve/qemu/100/backups", nil)
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
+		env := newAuthTestRouter(t, testStaticFS(), nil, ctrl, true, logger)
+		rec := env.do(http.MethodGet, "/api/nodes/pve/qemu/100/backups", nil)
 
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET /backups status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
@@ -2518,11 +2572,8 @@ func TestBackupsEndpoints(t *testing.T) {
 				return nil, fmt.Errorf("%w: PVEAPIToken=leak", proxmox.ErrForbidden)
 			},
 		}
-		errRec := httptest.NewRecorder()
-		NewRouter(testStaticFS(), "0.1.0-test", nil, errCtrl, true, logger).ServeHTTP(
-			errRec,
-			httptest.NewRequest(http.MethodGet, "/api/nodes/pve/qemu/100/backups", nil),
-		)
+		errEnv := newAuthTestRouter(t, testStaticFS(), nil, errCtrl, true, logger)
+		errRec := errEnv.do(http.MethodGet, "/api/nodes/pve/qemu/100/backups", nil)
 		if errRec.Code != http.StatusForbidden {
 			t.Fatalf("NodeBackupStorages ErrForbidden status = %d, want 403", errRec.Code)
 		}
@@ -2530,20 +2581,12 @@ func TestBackupsEndpoints(t *testing.T) {
 			t.Fatalf("error leaked secret: %s", errRec.Body.String())
 		}
 
-		badRec := httptest.NewRecorder()
-		NewRouter(testStaticFS(), "0.1.0-test", nil, errCtrl, true, logger).ServeHTTP(
-			badRec,
-			httptest.NewRequest(http.MethodGet, "/api/nodes/pve/qemu/99/backups", nil),
-		)
+		badRec := errEnv.do(http.MethodGet, "/api/nodes/pve/qemu/99/backups", nil)
 		if badRec.Code != http.StatusBadRequest {
 			t.Fatalf("invalid vmid status = %d, want 400", badRec.Code)
 		}
 
-		nilRec := httptest.NewRecorder()
-		NewRouter(testStaticFS(), "0.1.0-test", nil, nil, true, logger).ServeHTTP(
-			nilRec,
-			httptest.NewRequest(http.MethodGet, "/api/nodes/pve/qemu/100/backups", nil),
-		)
+		nilRec := newAuthTestRouter(t, testStaticFS(), nil, nil, true, logger).do(http.MethodGet, "/api/nodes/pve/qemu/100/backups", nil)
 		if nilRec.Code != http.StatusServiceUnavailable {
 			t.Fatalf("nil controller status = %d, want 503", nilRec.Code)
 		}
@@ -2565,12 +2608,10 @@ func TestBackupsEndpoints(t *testing.T) {
 			},
 		}
 
-		handler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, false, logger)
+		env := newAuthTestRouter(t, testStaticFS(), nil, ctrl, false, logger)
 
 		// Default compress -> zstd
-		reqDefault := httptest.NewRequest(http.MethodPost, "/api/nodes/pve/qemu/100/backups", strings.NewReader(`{"storage":"local","mode":"snapshot"}`))
-		recDefault := httptest.NewRecorder()
-		handler.ServeHTTP(recDefault, reqDefault)
+		recDefault := env.do(http.MethodPost, "/api/nodes/pve/qemu/100/backups", strings.NewReader(`{"storage":"local","mode":"snapshot"}`))
 
 		if recDefault.Code != http.StatusAccepted {
 			t.Fatalf("POST /backups status = %d, want 202 (body=%s)", recDefault.Code, recDefault.Body.String())
@@ -2584,9 +2625,7 @@ func TestBackupsEndpoints(t *testing.T) {
 		}
 
 		// Explicit compress -> gzip
-		reqGzip := httptest.NewRequest(http.MethodPost, "/api/nodes/pve/lxc/200/backups", strings.NewReader(`{"storage":"pbs-store","mode":"stop","compress":"gzip"}`))
-		recGzip := httptest.NewRecorder()
-		handler.ServeHTTP(recGzip, reqGzip)
+		recGzip := env.do(http.MethodPost, "/api/nodes/pve/lxc/200/backups", strings.NewReader(`{"storage":"pbs-store","mode":"stop","compress":"gzip"}`))
 
 		if recGzip.Code != http.StatusAccepted {
 			t.Fatalf("POST /backups gzip status = %d, want 202 (body=%s)", recGzip.Code, recGzip.Body.String())
@@ -2611,7 +2650,7 @@ func TestBackupsEndpoints(t *testing.T) {
 		var logBuf bytes.Buffer
 		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
 		ctrl := &mockProxmoxController{}
-		rwHandler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, false, logger)
+		rwEnv := newAuthTestRouter(t, testStaticFS(), nil, ctrl, false, logger)
 
 		cases := []struct {
 			name string
@@ -2628,9 +2667,7 @@ func TestBackupsEndpoints(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
-				rec := httptest.NewRecorder()
-				rwHandler.ServeHTTP(rec, req)
+				rec := rwEnv.do(http.MethodPost, tc.path, strings.NewReader(tc.body))
 				if rec.Code != http.StatusBadRequest {
 					t.Fatalf("%s: status = %d, want 400 (body=%s)", tc.name, rec.Code, rec.Body.String())
 				}
@@ -2641,10 +2678,8 @@ func TestBackupsEndpoints(t *testing.T) {
 		}
 
 		// Read-only blocks with 403
-		roHandler := NewRouter(testStaticFS(), "0.1.0-test", nil, ctrl, true, logger)
-		roReq := httptest.NewRequest(http.MethodPost, "/api/nodes/pve/qemu/100/backups", strings.NewReader(`{"storage":"local","mode":"snapshot"}`))
-		roRec := httptest.NewRecorder()
-		roHandler.ServeHTTP(roRec, roReq)
+		roEnv := newAuthTestRouter(t, testStaticFS(), nil, ctrl, true, logger)
+		roRec := roEnv.do(http.MethodPost, "/api/nodes/pve/qemu/100/backups", strings.NewReader(`{"storage":"local","mode":"snapshot"}`))
 		if roRec.Code != http.StatusForbidden {
 			t.Fatalf("read-only POST /backups status = %d, want 403", roRec.Code)
 		}
@@ -2656,12 +2691,757 @@ func TestBackupsEndpoints(t *testing.T) {
 		}
 
 		// Nil controller returns 503
-		nilHandler := NewRouter(testStaticFS(), "0.1.0-test", nil, nil, false, logger)
-		nilReq := httptest.NewRequest(http.MethodPost, "/api/nodes/pve/qemu/100/backups", strings.NewReader(`{"storage":"local","mode":"snapshot"}`))
-		nilRec := httptest.NewRecorder()
-		nilHandler.ServeHTTP(nilRec, nilReq)
+		nilEnv := newAuthTestRouter(t, testStaticFS(), nil, nil, false, logger)
+		nilRec := nilEnv.do(http.MethodPost, "/api/nodes/pve/qemu/100/backups", strings.NewReader(`{"storage":"local","mode":"snapshot"}`))
 		if nilRec.Code != http.StatusServiceUnavailable {
 			t.Fatalf("nil controller status = %d, want 503", nilRec.Code)
 		}
 	})
+}
+
+
+func TestAuthRequiredAllAPIRoutes(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ctrl := &mockProxmoxController{}
+
+	configuredHandler := NewRouter(RouterConfig{
+		StaticFS:   testStaticFS(),
+		Version:    "0.1.0-test",
+		Controller: ctrl,
+		ReadOnly:   false,
+		Logger:     logger,
+		Auth: &AuthOptions{
+			Username:     testAdminUsername,
+			PasswordHash: testPasswordHash(t),
+			Store:        auth.NewStore(time.Hour, 24*time.Hour),
+			RateLimiter:  auth.NewRateLimiter(),
+		},
+	})
+
+	unconfiguredHandler := NewRouter(RouterConfig{
+		StaticFS:   testStaticFS(),
+		Version:    "0.1.0-test",
+		Controller: ctrl,
+		ReadOnly:   false,
+		Logger:     logger,
+	})
+
+	for _, tc := range []struct {
+		name    string
+		handler http.Handler
+	}{
+		{name: "configured", handler: configuredHandler},
+		{name: "unconfigured_fail_closed", handler: unconfiguredHandler},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hzReq := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+			hzRec := httptest.NewRecorder()
+			tc.handler.ServeHTTP(hzRec, hzReq)
+			if hzRec.Code != http.StatusOK {
+				t.Fatalf("GET /healthz status = %d, want 200", hzRec.Code)
+			}
+
+			protectedRoutes := []struct {
+				method string
+				path   string
+				body   string
+			}{
+				{http.MethodGet, "/api/auth/me", ""},
+				{http.MethodPost, "/api/auth/logout", ""},
+				{http.MethodGet, "/api/settings", ""},
+				{http.MethodPost, "/api/settings/test-connection", ""},
+				{http.MethodGet, "/api/resources", ""},
+				{http.MethodPost, "/api/resources", ""},
+				{http.MethodGet, "/api/events", ""},
+				{http.MethodPost, "/api/nodes/pve/qemu/100/power", `{"action":"start"}`},
+				{http.MethodGet, "/api/nodes/pve/qemu/100/detail", ""},
+				{http.MethodGet, "/api/nodes/pve/qemu/100/rrddata", ""},
+				{http.MethodGet, "/api/nodes/pve/qemu/100/snapshots", ""},
+				{http.MethodPost, "/api/nodes/pve/qemu/100/snapshots", `{"name":"snap1"}`},
+				{http.MethodPost, "/api/nodes/pve/qemu/100/snapshots/snap1/rollback", ""},
+				{http.MethodDelete, "/api/nodes/pve/qemu/100/snapshots/snap1", ""},
+				{http.MethodGet, "/api/nodes/pve/qemu/100/backups", ""},
+				{http.MethodPost, "/api/nodes/pve/qemu/100/backups", `{"storage":"local","mode":"snapshot"}`},
+				{http.MethodPost, "/api/bulk/power", `{"action":"start","targets":[{"node":"pve","type":"qemu","vmid":100}]}`},
+				{http.MethodGet, "/api/tasks", ""},
+				{http.MethodGet, "/api/nodes/pve/tasks/UPID%3Apve%3A1%3A1%3A1%3Aqmstart%3A100%3Aroot%40pam%3A/status", ""},
+				{http.MethodGet, "/api/nodes/pve/tasks/UPID%3Apve%3A1%3A1%3A1%3Aqmstart%3A100%3Aroot%40pam%3A/log", ""},
+				{http.MethodGet, "/api", ""},
+				{http.MethodGet, "/api/", ""},
+				{http.MethodGet, "/api/nonexistent", ""},
+				{http.MethodPost, "/api/nonexistent", `{}`},
+			}
+
+			for _, route := range protectedRoutes {
+				var bodyReader io.Reader
+				if route.body != "" {
+					bodyReader = strings.NewReader(route.body)
+				}
+				req := httptest.NewRequest(route.method, route.path, bodyReader)
+				req.Header.Set("Origin", "http://"+req.Host)
+				rec := httptest.NewRecorder()
+				tc.handler.ServeHTTP(rec, req)
+				if rec.Code != http.StatusUnauthorized {
+					t.Fatalf("%s %s without cookie status = %d, want 401 (body=%s)", route.method, route.path, rec.Code, rec.Body.String())
+				}
+
+				badCookieReq := httptest.NewRequest(route.method, route.path, strings.NewReader(route.body))
+				badCookieReq.Header.Set("Origin", "http://"+badCookieReq.Host)
+				badCookieReq.AddCookie(&http.Cookie{Name: auth.CookieName, Value: "invalid-session-token"})
+				badCookieRec := httptest.NewRecorder()
+				tc.handler.ServeHTTP(badCookieRec, badCookieReq)
+				if badCookieRec.Code != http.StatusUnauthorized {
+					t.Fatalf("%s %s with bogus cookie status = %d, want 401", route.method, route.path, badCookieRec.Code)
+				}
+			}
+		})
+	}
+
+	// Unconfigured login returns 503.
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"admin","password":"secret-password"}`))
+	loginReq.Header.Set("Origin", "http://"+loginReq.Host)
+	loginRec := httptest.NewRecorder()
+	unconfiguredHandler.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unconfigured login status = %d, want 503 (body=%s)", loginRec.Code, loginRec.Body.String())
+	}
+}
+
+func TestAuthLoginLogoutAndCookieAttributes(t *testing.T) {
+	now := time.Date(2026, 12, 17, 4, 0, 0, 0, time.UTC)
+	hash := testPasswordHash(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	for _, secureCookie := range []bool{false, true} {
+		t.Run(fmt.Sprintf("secure_cookie_%v", secureCookie), func(t *testing.T) {
+			curNow := now
+			store := auth.NewStore(30*time.Minute, 2*time.Hour, auth.WithNow(func() time.Time { return curNow }))
+			rl := auth.NewRateLimiter(auth.WithRateNow(func() time.Time { return curNow }))
+			handler := NewRouter(RouterConfig{
+				StaticFS: testStaticFS(),
+				Version:  "0.1.0-test",
+				ReadOnly: true,
+				Logger:   logger,
+				Auth: &AuthOptions{
+					Username:     testAdminUsername,
+					PasswordHash: hash,
+					Store:        store,
+					RateLimiter:  rl,
+					SecureCookie: secureCookie,
+				},
+			})
+
+			// Wrong username and wrong password must produce identical 401 body.
+			badUserReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"wrong-user","password":"`+testAdminPassword+`"}`))
+			badUserReq.Header.Set("Origin", "http://"+badUserReq.Host)
+			badUserRec := httptest.NewRecorder()
+			handler.ServeHTTP(badUserRec, badUserReq)
+
+			badPassReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"`+testAdminUsername+`","password":"wrong-password-123"}`))
+			badPassReq.Header.Set("Origin", "http://"+badPassReq.Host)
+			badPassRec := httptest.NewRecorder()
+			handler.ServeHTTP(badPassRec, badPassReq)
+
+			emptyReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"   ","password":""}`))
+			emptyReq.Header.Set("Origin", "http://"+emptyReq.Host)
+			emptyRec := httptest.NewRecorder()
+			handler.ServeHTTP(emptyRec, emptyReq)
+
+			if badUserRec.Code != http.StatusUnauthorized || badPassRec.Code != http.StatusUnauthorized || emptyRec.Code != http.StatusUnauthorized {
+				t.Fatalf("bad login codes = (%d, %d, %d), want all 401", badUserRec.Code, badPassRec.Code, emptyRec.Code)
+			}
+			if badUserRec.Body.String() != badPassRec.Body.String() || badUserRec.Body.String() != emptyRec.Body.String() {
+				t.Fatalf("error messages differ: badUser=%q badPass=%q empty=%q", badUserRec.Body.String(), badPassRec.Body.String(), emptyRec.Body.String())
+			}
+
+			// Cross-origin login blocked with 403.
+			crossOriginReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"`+testAdminUsername+`","password":"`+testAdminPassword+`"}`))
+			crossOriginReq.Header.Set("Origin", "https://evil.example")
+			crossOriginRec := httptest.NewRecorder()
+			handler.ServeHTTP(crossOriginRec, crossOriginReq)
+			if crossOriginRec.Code != http.StatusForbidden {
+				t.Fatalf("cross-origin login status = %d, want 403", crossOriginRec.Code)
+			}
+
+			// Valid login issues session cookie + CSRF token.
+			loginReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"`+testAdminUsername+`","password":"`+testAdminPassword+`"}`))
+			loginReq.Header.Set("Origin", "http://"+loginReq.Host)
+			loginRec := httptest.NewRecorder()
+			handler.ServeHTTP(loginRec, loginReq)
+
+			if loginRec.Code != http.StatusOK {
+				t.Fatalf("valid login status = %d, want 200 (body=%s)", loginRec.Code, loginRec.Body.String())
+			}
+			if cc := loginRec.Header().Get("Cache-Control"); cc != "no-store" {
+				t.Fatalf("login Cache-Control = %q, want no-store", cc)
+			}
+
+			var loginResp authSessionResponse
+			if err := json.Unmarshal(loginRec.Body.Bytes(), &loginResp); err != nil {
+				t.Fatalf("decode login response: %v", err)
+			}
+			if loginResp.Username != testAdminUsername || loginResp.CSRFToken == "" || !loginResp.ReadOnly || loginResp.ExpiresAt == "" {
+				t.Fatalf("unexpected login response: %+v", loginResp)
+			}
+
+			cookies := loginRec.Result().Cookies()
+			var sessCookie *http.Cookie
+			for _, c := range cookies {
+				if c.Name == auth.CookieName {
+					sessCookie = c
+					break
+				}
+			}
+			if sessCookie == nil || sessCookie.Value == "" {
+				t.Fatalf("missing %s Set-Cookie header", auth.CookieName)
+			}
+			if !sessCookie.HttpOnly || sessCookie.SameSite != http.SameSiteStrictMode || sessCookie.Path != auth.CookiePath || sessCookie.Secure != secureCookie {
+				t.Fatalf("unexpected cookie attributes: HttpOnly=%v SameSite=%v Path=%q Secure=%v (want Secure=%v)",
+					sessCookie.HttpOnly, sessCookie.SameSite, sessCookie.Path, sessCookie.Secure, secureCookie)
+			}
+
+			// GET /api/auth/me succeeds with cookie.
+			meReq := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+			meReq.AddCookie(&http.Cookie{Name: auth.CookieName, Value: sessCookie.Value})
+			meRec := httptest.NewRecorder()
+			handler.ServeHTTP(meRec, meReq)
+			if meRec.Code != http.StatusOK {
+				t.Fatalf("GET /api/auth/me status = %d, want 200", meRec.Code)
+			}
+			if cc := meRec.Header().Get("Cache-Control"); cc != "no-store" {
+				t.Fatalf("/api/auth/me Cache-Control = %q, want no-store", cc)
+			}
+			var meResp authSessionResponse
+			if err := json.Unmarshal(meRec.Body.Bytes(), &meResp); err != nil {
+				t.Fatalf("decode /api/auth/me: %v", err)
+			}
+			if meResp.Username != loginResp.Username || meResp.CSRFToken != loginResp.CSRFToken || meResp.ReadOnly != loginResp.ReadOnly {
+				t.Fatalf("unexpected /api/auth/me response: %+v vs login %+v", meResp, loginResp)
+			}
+
+			// Logout without CSRF fails with 403.
+			logoutNoCSRF := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
+			logoutNoCSRF.Header.Set("Origin", "http://"+logoutNoCSRF.Host)
+			logoutNoCSRF.AddCookie(&http.Cookie{Name: auth.CookieName, Value: sessCookie.Value})
+			logoutNoCSRFRec := httptest.NewRecorder()
+			handler.ServeHTTP(logoutNoCSRFRec, logoutNoCSRF)
+			if logoutNoCSRFRec.Code != http.StatusForbidden {
+				t.Fatalf("logout without CSRF status = %d, want 403", logoutNoCSRFRec.Code)
+			}
+
+			// Logout with cookie + CSRF succeeds, clears cookie, and revokes session.
+			logoutReq := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
+			logoutReq.Header.Set("Origin", "http://"+logoutReq.Host)
+			logoutReq.Header.Set(auth.CSRFHeader, loginResp.CSRFToken)
+			logoutReq.AddCookie(&http.Cookie{Name: auth.CookieName, Value: sessCookie.Value})
+			logoutRec := httptest.NewRecorder()
+			handler.ServeHTTP(logoutRec, logoutReq)
+			if logoutRec.Code != http.StatusOK {
+				t.Fatalf("logout status = %d, want 200 (body=%s)", logoutRec.Code, logoutRec.Body.String())
+			}
+
+			var clearedCookie *http.Cookie
+			for _, c := range logoutRec.Result().Cookies() {
+				if c.Name == auth.CookieName {
+					clearedCookie = c
+					break
+				}
+			}
+			if clearedCookie == nil || clearedCookie.MaxAge >= 0 || clearedCookie.Value != "" {
+				t.Fatalf("expected cleared session cookie, got %+v", clearedCookie)
+			}
+
+			// Old session cookie is now rejected.
+			meAfterLogout := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+			meAfterLogout.AddCookie(&http.Cookie{Name: auth.CookieName, Value: sessCookie.Value})
+			meAfterLogoutRec := httptest.NewRecorder()
+			handler.ServeHTTP(meAfterLogoutRec, meAfterLogout)
+			if meAfterLogoutRec.Code != http.StatusUnauthorized {
+				t.Fatalf("GET /api/auth/me after logout status = %d, want 401", meAfterLogoutRec.Code)
+			}
+
+			// Expired session returns 401.
+			sess2, err := store.Create(testAdminUsername)
+			if err != nil {
+				t.Fatalf("store.Create: %v", err)
+			}
+			curNow = curNow.Add(31 * time.Minute)
+			expiredReq := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+			expiredReq.AddCookie(&http.Cookie{Name: auth.CookieName, Value: sess2.ID})
+			expiredRec := httptest.NewRecorder()
+			handler.ServeHTTP(expiredRec, expiredReq)
+			if expiredRec.Code != http.StatusUnauthorized {
+				t.Fatalf("expired session status = %d, want 401", expiredRec.Code)
+			}
+		})
+	}
+}
+
+func TestAuthLoginRateLimiting(t *testing.T) {
+	now := time.Date(2026, 12, 17, 4, 0, 0, 0, time.UTC)
+	hash := testPasswordHash(t)
+
+	t.Run("rate limits after 5 failures and ignores X-Forwarded-For when TrustProxy is false", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+		rl := auth.NewRateLimiter(auth.WithRateNow(func() time.Time { return now }))
+		store := auth.NewStore(time.Hour, 24*time.Hour, auth.WithNow(func() time.Time { return now }))
+
+		handler := NewRouter(RouterConfig{
+			StaticFS: testStaticFS(),
+			Version:  "0.1.0-test",
+			Logger:   logger,
+			Auth: &AuthOptions{
+				Username:     testAdminUsername,
+				PasswordHash: hash,
+				Store:        store,
+				RateLimiter:  rl,
+				TrustProxy:   false,
+			},
+		})
+
+		for i := 0; i < 6; i++ {
+			req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"admin","password":"wrong-password-123"}`))
+			req.RemoteAddr = "198.51.100.42:54321"
+			req.Header.Set("X-Forwarded-For", fmt.Sprintf("203.0.113.%d", i+1))
+			req.Header.Set("Origin", "http://"+req.Host)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("attempt %d status = %d, want 401", i+1, rec.Code)
+			}
+		}
+
+		// 7th attempt should be blocked with 429 + Retry-After.
+		blockedReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"admin","password":"`+testAdminPassword+`"}`))
+		blockedReq.RemoteAddr = "198.51.100.42:9999"
+		blockedReq.Header.Set("X-Forwarded-For", "203.0.113.250")
+		blockedReq.Header.Set("Origin", "http://"+blockedReq.Host)
+		blockedRec := httptest.NewRecorder()
+		handler.ServeHTTP(blockedRec, blockedReq)
+
+		if blockedRec.Code != http.StatusTooManyRequests {
+			t.Fatalf("rate-limited status = %d, want 429 (body=%s)", blockedRec.Code, blockedRec.Body.String())
+		}
+		retryAfter, err := strconv.Atoi(blockedRec.Header().Get("Retry-After"))
+		if err != nil || retryAfter < 1 {
+			t.Fatalf("Retry-After = %q, want integer >= 1", blockedRec.Header().Get("Retry-After"))
+		}
+		logs := logBuf.String()
+		if !strings.Contains(logs, "result=rate_limited") || !strings.Contains(logs, "remote_ip=198.51.100.42") {
+			t.Fatalf("expected rate_limited audit log with RemoteAddr IP, got: %s", logs)
+		}
+	})
+
+	t.Run("uses X-Forwarded-For when TrustProxy is true", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+		rl := auth.NewRateLimiter(auth.WithRateNow(func() time.Time { return now }))
+		store := auth.NewStore(time.Hour, 24*time.Hour, auth.WithNow(func() time.Time { return now }))
+
+		handler := NewRouter(RouterConfig{
+			StaticFS: testStaticFS(),
+			Version:  "0.1.0-test",
+			Logger:   logger,
+			Auth: &AuthOptions{
+				Username:     testAdminUsername,
+				PasswordHash: hash,
+				Store:        store,
+				RateLimiter:  rl,
+				TrustProxy:   true,
+			},
+		})
+
+		for i := 0; i < 6; i++ {
+			req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"admin","password":"wrong-password-123"}`))
+			req.RemoteAddr = "127.0.0.1:8080"
+			req.Header.Set("X-Forwarded-For", "203.0.113.77")
+			req.Header.Set("Origin", "http://"+req.Host)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("attempt %d status = %d, want 401", i+1, rec.Code)
+			}
+		}
+
+		// Same X-Forwarded-For IP is rate-limited.
+		blockedReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"admin","password":"wrong-password-123"}`))
+		blockedReq.RemoteAddr = "127.0.0.1:8080"
+		blockedReq.Header.Set("X-Forwarded-For", "203.0.113.77")
+		blockedReq.Header.Set("Origin", "http://"+blockedReq.Host)
+		blockedRec := httptest.NewRecorder()
+		handler.ServeHTTP(blockedRec, blockedReq)
+		if blockedRec.Code != http.StatusTooManyRequests {
+			t.Fatalf("expected 429 for X-Forwarded-For IP, got %d", blockedRec.Code)
+		}
+
+		// Different X-Forwarded-For IP is allowed.
+		otherReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"admin","password":"`+testAdminPassword+`"}`))
+		otherReq.RemoteAddr = "127.0.0.1:8080"
+		otherReq.Header.Set("X-Forwarded-For", "203.0.113.88")
+		otherReq.Header.Set("Origin", "http://"+otherReq.Host)
+		otherRec := httptest.NewRecorder()
+		handler.ServeHTTP(otherRec, otherReq)
+		if otherRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for distinct X-Forwarded-For IP, got %d", otherRec.Code)
+		}
+	})
+}
+
+func TestCSRFProtectionOnMutations(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ctrl := &mockProxmoxController{}
+	env := newAuthTestRouter(t, testStaticFS(), nil, ctrl, false, logger)
+
+	mutations := []struct {
+		name   string
+		method string
+		path   string
+		body   string
+	}{
+		{"power", http.MethodPost, "/api/nodes/pve/qemu/100/power", `{"action":"start"}`},
+		{"bulk_power", http.MethodPost, "/api/bulk/power", `{"action":"start","targets":[{"node":"pve","type":"qemu","vmid":100}]}`},
+		{"snapshot_create", http.MethodPost, "/api/nodes/pve/qemu/100/snapshots", `{"name":"snap1"}`},
+		{"snapshot_rollback", http.MethodPost, "/api/nodes/pve/qemu/100/snapshots/snap1/rollback", ""},
+		{"snapshot_delete", http.MethodDelete, "/api/nodes/pve/qemu/100/snapshots/snap1", ""},
+		{"backup_create", http.MethodPost, "/api/nodes/pve/qemu/100/backups", `{"storage":"local","mode":"snapshot"}`},
+		{"test_connection", http.MethodPost, "/api/settings/test-connection", ""},
+		{"logout", http.MethodPost, "/api/auth/logout", ""},
+	}
+
+	for _, m := range mutations {
+		t.Run(m.name, func(t *testing.T) {
+			cases := []struct {
+				label   string
+				mutate  func(*http.Request)
+			}{
+				{
+					label: "missing_csrf_token",
+					mutate: func(r *http.Request) {
+						r.Header.Set("Origin", "http://"+r.Host)
+					},
+				},
+				{
+					label: "wrong_csrf_token",
+					mutate: func(r *http.Request) {
+						r.Header.Set("Origin", "http://"+r.Host)
+						r.Header.Set(auth.CSRFHeader, "wrong-csrf-token")
+					},
+				},
+				{
+					label: "mismatched_origin",
+					mutate: func(r *http.Request) {
+						r.Header.Set("Origin", "https://evil.example")
+						r.Header.Set(auth.CSRFHeader, env.session.CSRFToken)
+					},
+				},
+				{
+					label: "null_origin",
+					mutate: func(r *http.Request) {
+						r.Header.Set("Origin", "null")
+						r.Header.Set(auth.CSRFHeader, env.session.CSRFToken)
+					},
+				},
+				{
+					label: "sec_fetch_site_cross_site",
+					mutate: func(r *http.Request) {
+						r.Header.Set("Sec-Fetch-Site", "cross-site")
+						r.Header.Set(auth.CSRFHeader, env.session.CSRFToken)
+					},
+				},
+			}
+
+			for _, tc := range cases {
+				t.Run(tc.label, func(t *testing.T) {
+					var bodyReader io.Reader
+					if m.body != "" {
+						bodyReader = strings.NewReader(m.body)
+					}
+					req := httptest.NewRequest(m.method, m.path, bodyReader)
+					req.AddCookie(&http.Cookie{Name: auth.CookieName, Value: env.session.ID})
+					tc.mutate(req)
+					rec := env.doRequest(req)
+					if rec.Code != http.StatusForbidden {
+						t.Fatalf("%s/%s status = %d, want 403 (body=%s)", m.name, tc.label, rec.Code, rec.Body.String())
+					}
+				})
+			}
+		})
+	}
+
+	if ctrl.PowerCallCount() != 0 || ctrl.SnapshotWriteCallCount() != 0 || ctrl.BackupWriteCallCount() != 0 {
+		t.Fatalf("controller should never be invoked when CSRF check fails")
+	}
+}
+
+func TestSettingsAndConnectionDiagnostics(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	hash := testPasswordHash(t)
+
+	t.Run("GET /api/settings returns safe metadata without secrets", func(t *testing.T) {
+		env := newTestRouterEnv(t, RouterConfig{
+			StaticFS: testStaticFS(),
+			Version:  "0.6.0-test",
+			ReadOnly: true,
+			Logger:   logger,
+			Auth: &AuthOptions{
+				Username:     testAdminUsername,
+				PasswordHash: hash,
+			},
+			Settings: SettingsInfo{
+				ProxmoxURL:            "https://pve.lab.local:8006",
+				TokenID:               "labdeck@pve!ro",
+				TokenConfigured:       true,
+				ReadOnly:              true,
+				PollIntervalSeconds:   5,
+				TLSMode:               "fingerprint",
+				TLSInsecureSkipVerify: false,
+				TLSFingerprintSet:     true,
+				TLSCACertSet:          false,
+				SessionIdleTimeout:    "24h",
+				SessionMaxLifetime:    "168h",
+			},
+		})
+
+		rec := env.do(http.MethodGet, "/api/settings", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/settings status = %d, want 200", rec.Code)
+		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("Cache-Control = %q, want no-store", cc)
+		}
+		body := rec.Body.String()
+		if strings.Contains(body, hash) || strings.Contains(body, "argon2id") || strings.Contains(body, "token_secret") {
+			t.Fatalf("settings response leaked sensitive field: %s", body)
+		}
+
+		var got SettingsInfo
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatalf("decode settings: %v", err)
+		}
+		if got.ProxmoxURL != "https://pve.lab.local:8006" || got.TokenID != "labdeck@pve!ro" || !got.TokenConfigured ||
+			!got.ReadOnly || got.PollIntervalSeconds != 5 || got.TLSMode != "fingerprint" || !got.TLSFingerprintSet ||
+			got.Version != "0.6.0-test" || got.AuthUsername != testAdminUsername ||
+			got.SessionIdleTimeout != "24h" || got.SessionMaxLifetime != "168h" {
+			t.Fatalf("unexpected settings payload: %+v", got)
+		}
+	})
+
+	t.Run("POST /api/settings/test-connection works in read_only mode and counts nodes/guests", func(t *testing.T) {
+		ctrl := &mockProxmoxController{
+			versionFn: func(context.Context) (proxmox.VersionInfo, error) {
+				return proxmox.VersionInfo{Version: "8.2.7", Release: "8.2"}, nil
+			},
+			clusterResourcesFn: func(context.Context) ([]proxmox.Resource, error) {
+				return []proxmox.Resource{
+					{Type: "node", Node: "pve1"},
+					{Type: "node", Node: "pve2"},
+					{Type: "qemu", VMID: 100, Node: "pve1"},
+					{Type: "lxc", VMID: 200, Node: "pve2"},
+					{Type: "storage", Node: "pve1"},
+					{Type: "pool"},
+				}, nil
+			},
+		}
+		env := newAuthTestRouter(t, testStaticFS(), nil, ctrl, true, logger)
+		rec := env.do(http.MethodPost, "/api/settings/test-connection", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+		var resp testConnectionResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode test-connection: %v", err)
+		}
+		if !resp.OK || resp.ProxmoxVersion != "8.2.7" || resp.ProxmoxRelease != "8.2" ||
+			resp.NodeCount != 2 || resp.GuestCount != 2 || resp.LatencyMS < 0 {
+			t.Fatalf("unexpected test-connection success response: %+v", resp)
+		}
+	})
+
+	t.Run("POST /api/settings/test-connection classifies unconfigured and upstream errors safely", func(t *testing.T) {
+		unconfiguredEnv := newAuthTestRouter(t, testStaticFS(), nil, nil, true, logger)
+		unconfRec := unconfiguredEnv.do(http.MethodPost, "/api/settings/test-connection", nil)
+		if unconfRec.Code != http.StatusOK {
+			t.Fatalf("unconfigured status = %d, want 200", unconfRec.Code)
+		}
+		var unconfResp testConnectionResponse
+		if err := json.Unmarshal(unconfRec.Body.Bytes(), &unconfResp); err != nil {
+			t.Fatalf("decode unconfigured response: %v", err)
+		}
+		if unconfResp.OK || unconfResp.ErrorCode != "unconfigured" || unconfResp.Hint == "" {
+			t.Fatalf("unexpected unconfigured response: %+v", unconfResp)
+		}
+
+		cases := []struct {
+			name         string
+			err          error
+			wantCode     string
+			wantHintSub  string
+		}{
+			{"tls_error", fmt.Errorf("%w: secret-token-leak", proxmox.ErrTLS), "tls_error", "cert_fingerprint"},
+			{"bad_token", fmt.Errorf("%w: secret-token-leak", proxmox.ErrUnauthorized), "bad_token", "token_id"},
+			{"insufficient_permission", fmt.Errorf("%w: secret-token-leak", proxmox.ErrForbidden), "insufficient_permission", "PVEAuditor"},
+			{"unreachable", fmt.Errorf("%w: secret-token-leak", proxmox.ErrUnreachable), "unreachable", "8006"},
+			{"upstream_error", fmt.Errorf("%w: secret-token-leak", proxmox.ErrUpstream), "upstream_error", "Proxmox"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				ctrl := &mockProxmoxController{
+					versionFn: func(context.Context) (proxmox.VersionInfo, error) {
+						return proxmox.VersionInfo{}, tc.err
+					},
+				}
+				env := newAuthTestRouter(t, testStaticFS(), nil, ctrl, true, logger)
+				rec := env.do(http.MethodPost, "/api/settings/test-connection", nil)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status = %d, want 200", rec.Code)
+				}
+				if strings.Contains(rec.Body.String(), "secret-token-leak") {
+					t.Fatalf("response leaked error secret: %s", rec.Body.String())
+				}
+				var resp testConnectionResponse
+				if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+					t.Fatalf("decode response: %v", err)
+				}
+				if resp.OK || resp.ErrorCode != tc.wantCode || resp.Message == "" || !strings.Contains(resp.Hint, tc.wantHintSub) {
+					t.Fatalf("unexpected diagnostic response: %+v (want code=%s hintSub=%s)", resp, tc.wantCode, tc.wantHintSub)
+				}
+			})
+		}
+	})
+}
+
+func TestAuditLogsIncludeUserAndNoSecrets(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+	hash := testPasswordHash(t)
+	proxmoxSecret := "pve-super-secret-token-value"
+	ctrl := &mockProxmoxController{
+		powerFn: func(context.Context, string, proxmox.GuestType, int, proxmox.PowerAction) (string, error) {
+			return "UPID:pve:1:1:1:qmstart:100:admin:", nil
+		},
+	}
+
+	store := auth.NewStore(time.Hour, 24*time.Hour)
+	rl := auth.NewRateLimiter()
+
+	rwHandler := NewRouter(RouterConfig{
+		StaticFS:   testStaticFS(),
+		Version:    "0.1.0-test",
+		Controller: ctrl,
+		ReadOnly:   false,
+		Logger:     logger,
+		Auth: &AuthOptions{
+			Username:     testAdminUsername,
+			PasswordHash: hash,
+			Store:        store,
+			RateLimiter:  rl,
+		},
+	})
+
+	// 1. Failed login (must NOT log entered username or password).
+	failLogin := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"attacker-probe-user","password":"wrong-probe-password"}`))
+	failLogin.RemoteAddr = "192.0.2.50:1111"
+	failLogin.Header.Set("Origin", "http://"+failLogin.Host)
+	rwHandler.ServeHTTP(httptest.NewRecorder(), failLogin)
+
+	// 2. Successful login.
+	okLogin := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"`+testAdminUsername+`","password":"`+testAdminPassword+`"}`))
+	okLogin.RemoteAddr = "192.0.2.51:2222"
+	okLogin.Header.Set("Origin", "http://"+okLogin.Host)
+	okLoginRec := httptest.NewRecorder()
+	rwHandler.ServeHTTP(okLoginRec, okLogin)
+	if okLoginRec.Code != http.StatusOK {
+		t.Fatalf("login status = %d, want 200", okLoginRec.Code)
+	}
+	var loginResp authSessionResponse
+	if err := json.Unmarshal(okLoginRec.Body.Bytes(), &loginResp); err != nil {
+		t.Fatalf("decode login: %v", err)
+	}
+	var sessCookie *http.Cookie
+	for _, c := range okLoginRec.Result().Cookies() {
+		if c.Name == auth.CookieName {
+			sessCookie = c
+			break
+		}
+	}
+	if sessCookie == nil {
+		t.Fatal("missing session cookie")
+	}
+
+	doAuthed := func(h http.Handler, method, path, body string) {
+		var r io.Reader
+		if body != "" {
+			r = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, path, r)
+		req.RemoteAddr = "192.0.2.51:3333"
+		req.Header.Set("Origin", "http://"+req.Host)
+		req.Header.Set(auth.CSRFHeader, loginResp.CSRFToken)
+		req.Header.Set("Authorization", "PVEAPIToken=root@pam!dev="+proxmoxSecret)
+		req.AddCookie(&http.Cookie{Name: auth.CookieName, Value: sessCookie.Value})
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+	}
+
+	// 3. Authenticated mutations (rw).
+	doAuthed(rwHandler, http.MethodPost, "/api/nodes/pve/qemu/100/power", `{"action":"start"}`)
+	doAuthed(rwHandler, http.MethodPost, "/api/bulk/power", `{"action":"stop","targets":[{"node":"pve","type":"qemu","vmid":100}]}`)
+	doAuthed(rwHandler, http.MethodPost, "/api/nodes/pve/qemu/100/snapshots", `{"name":"snap1"}`)
+	doAuthed(rwHandler, http.MethodPost, "/api/nodes/pve/qemu/100/snapshots/snap1/rollback", "")
+	doAuthed(rwHandler, http.MethodDelete, "/api/nodes/pve/qemu/100/snapshots/snap1", "")
+	doAuthed(rwHandler, http.MethodPost, "/api/nodes/pve/qemu/100/backups", `{"storage":"local","mode":"snapshot"}`)
+	doAuthed(rwHandler, http.MethodPost, "/api/settings/test-connection", "")
+
+	// 4. Read-only blocked mutation with same session store.
+	roHandler := NewRouter(RouterConfig{
+		StaticFS:   testStaticFS(),
+		Version:    "0.1.0-test",
+		Controller: ctrl,
+		ReadOnly:   true,
+		Logger:     logger,
+		Auth: &AuthOptions{
+			Username:     testAdminUsername,
+			PasswordHash: hash,
+			Store:        store,
+			RateLimiter:  rl,
+		},
+	})
+	doAuthed(roHandler, http.MethodPost, "/api/nodes/pve/qemu/100/power", `{"action":"start"}`)
+
+	// 5. Logout.
+	doAuthed(rwHandler, http.MethodPost, "/api/auth/logout", "")
+
+	logs := logBuf.String()
+	for _, sensitive := range []string{
+		testAdminPassword,
+		"wrong-probe-password",
+		"attacker-probe-user",
+		hash,
+		sessCookie.Value,
+		loginResp.CSRFToken,
+		proxmoxSecret,
+	} {
+		if strings.Contains(logs, sensitive) {
+			t.Fatalf("audit/request logs leaked sensitive value %q:\n%s", sensitive, logs)
+		}
+	}
+
+	var auditLines []string
+	for _, line := range strings.Split(strings.TrimSpace(logs), "\n") {
+		if strings.Contains(line, "msg=audit") {
+			auditLines = append(auditLines, line)
+		}
+	}
+	if len(auditLines) < 10 {
+		t.Fatalf("expected at least 10 audit log lines, got %d:\n%s", len(auditLines), logs)
+	}
+	for _, line := range auditLines {
+		if !strings.Contains(line, "remote_ip=") {
+			t.Fatalf("audit line missing remote_ip: %s", line)
+		}
+		if !strings.Contains(line, "result=invalid_credentials") && !strings.Contains(line, "user="+testAdminUsername) {
+			t.Fatalf("authenticated audit line missing user=%s: %s", testAdminUsername, line)
+		}
+	}
 }

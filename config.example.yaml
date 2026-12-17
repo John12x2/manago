@@ -17,3 +17,14 @@ proxmox:
 
 log:
   level: "info"
+
+auth:
+  username: "admin"
+  # Generate a password hash by running `labdeck hash-password` (or set LABDECK_AUTH_PASSWORD_HASH).
+  password_hash: ""
+  session_idle_timeout: "24h"
+  session_max_lifetime: "168h"
+  # Always enabled automatically when server.tls_cert and server.tls_key are configured.
+  secure_cookie: false
+  # Enable only when running behind a trusted reverse proxy (honors X-Real-IP / X-Forwarded-For / Origin checks).
+  trust_proxy: false

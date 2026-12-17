@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"labdeck/internal/auth"
 	"labdeck/internal/config"
 )
 
@@ -267,4 +269,210 @@ func TestBuildHub(t *testing.T) {
 			t.Fatal("error leaked token secret")
 		}
 	})
+}
+
+func TestRunHashPasswordPiped(t *testing.T) {
+	t.Run("valid password outputs verifiable argon2id hash", func(t *testing.T) {
+		const pw = "correct-horse-battery-staple"
+		var stdout, stderr bytes.Buffer
+		code := runHashPassword(strings.NewReader(pw+"\r\nextra-line\n"), &stdout, &stderr, false, nil)
+		if code != 0 {
+			t.Fatalf("expected exit 0, got %d; stderr: %s", code, stderr.String())
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("expected empty stderr in piped mode, got: %s", stderr.String())
+		}
+
+		hash := strings.TrimSpace(stdout.String())
+		if err := auth.ValidatePasswordHashFormat(hash); err != nil {
+			t.Fatalf("ValidatePasswordHashFormat failed: %v (hash=%q)", err, hash)
+		}
+		ok, err := auth.VerifyPassword(pw, hash)
+		if err != nil || !ok {
+			t.Fatalf("VerifyPassword = (%v, %v), want (true, nil)", ok, err)
+		}
+	})
+
+	t.Run("short password fails with exit 1", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := runHashPassword(strings.NewReader("too-short\n"), &stdout, &stderr, false, nil)
+		if code != 1 {
+			t.Fatalf("expected exit 1, got %d", code)
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("expected empty stdout on failure, got: %s", stdout.String())
+		}
+		if !strings.Contains(stderr.String(), "invalid password") {
+			t.Fatalf("expected invalid password error on stderr, got: %s", stderr.String())
+		}
+	})
+
+	t.Run("too-long password fails with exit 1", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		longPW := strings.Repeat("a", auth.MaxPasswordLen+1) + "\n"
+		code := runHashPassword(strings.NewReader(longPW), &stdout, &stderr, false, nil)
+		if code != 1 {
+			t.Fatalf("expected exit 1, got %d", code)
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("expected empty stdout on failure, got: %s", stdout.String())
+		}
+		if !strings.Contains(stderr.String(), "invalid password") {
+			t.Fatalf("expected invalid password error on stderr, got: %s", stderr.String())
+		}
+	})
+}
+
+func TestRunHashPasswordTTY(t *testing.T) {
+	t.Run("matching prompts succeed", func(t *testing.T) {
+		const pw = "labdeck-tty-password-42"
+		calls := 0
+		readFn := func(int) ([]byte, error) {
+			calls++
+			return []byte(pw), nil
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := runHashPassword(&bytes.Buffer{}, &stdout, &stderr, true, readFn)
+		if code != 0 {
+			t.Fatalf("expected exit 0, got %d; stderr: %s", code, stderr.String())
+		}
+		if calls != 2 {
+			t.Fatalf("expected 2 password prompts, got %d", calls)
+		}
+		if !strings.Contains(stderr.String(), "Enter password") || !strings.Contains(stderr.String(), "Confirm password") {
+			t.Fatalf("expected password prompts on stderr, got: %s", stderr.String())
+		}
+
+		hash := strings.TrimSpace(stdout.String())
+		ok, err := auth.VerifyPassword(pw, hash)
+		if err != nil || !ok {
+			t.Fatalf("VerifyPassword = (%v, %v), want (true, nil)", ok, err)
+		}
+	})
+
+	t.Run("mismatched confirmation fails with exit 1", func(t *testing.T) {
+		calls := 0
+		readFn := func(int) ([]byte, error) {
+			calls++
+			if calls == 1 {
+				return []byte("first-valid-password"), nil
+			}
+			return []byte("second-valid-password"), nil
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := runHashPassword(&bytes.Buffer{}, &stdout, &stderr, true, readFn)
+		if code != 1 {
+			t.Fatalf("expected exit 1, got %d", code)
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("expected empty stdout on mismatch, got: %s", stdout.String())
+		}
+		if !strings.Contains(stderr.String(), "do not match") {
+			t.Fatalf("expected mismatch error on stderr, got: %s", stderr.String())
+		}
+	})
+
+	t.Run("reader error fails with exit 1", func(t *testing.T) {
+		readFn := func(int) ([]byte, error) {
+			return nil, errors.New("tty read aborted")
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := runHashPassword(&bytes.Buffer{}, &stdout, &stderr, true, readFn)
+		if code != 1 {
+			t.Fatalf("expected exit 1, got %d", code)
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("expected empty stdout on read error, got: %s", stdout.String())
+		}
+	})
+}
+
+func TestValidateServerAuthConfig(t *testing.T) {
+	t.Run("empty hash fails closed", func(t *testing.T) {
+		_, err := validateServerAuthConfig(config.AuthConfig{Username: "admin"})
+		if !errors.Is(err, errEmptyPasswordHash) {
+			t.Fatalf("err = %v, want errEmptyPasswordHash", err)
+		}
+	})
+
+	t.Run("invalid hash format fails closed", func(t *testing.T) {
+		_, err := validateServerAuthConfig(config.AuthConfig{
+			Username:     "admin",
+			PasswordHash: config.Secret("not-a-valid-phc-hash"),
+		})
+		if err == nil || errors.Is(err, errEmptyPasswordHash) {
+			t.Fatalf("expected invalid format error, got %v", err)
+		}
+	})
+
+	t.Run("valid argon2id hash succeeds", func(t *testing.T) {
+		hash, err := auth.HashPassword("valid-test-password-123")
+		if err != nil {
+			t.Fatalf("HashPassword failed: %v", err)
+		}
+		got, err := validateServerAuthConfig(config.AuthConfig{
+			Username:     "admin",
+			PasswordHash: config.Secret("  " + hash + "  "),
+		})
+		if err != nil {
+			t.Fatalf("validateServerAuthConfig failed: %v", err)
+		}
+		if got != hash {
+			t.Fatalf("returned hash = %q, want %q", got, hash)
+		}
+	})
+}
+
+func TestBuildSettingsInfo(t *testing.T) {
+	cfg := config.Default()
+	cfg.Proxmox.URL = "https://user:secret@pve.lab.local:8006/api2/json?token=abc"
+	cfg.Proxmox.TokenID = "labdeck@pve!ro"
+	cfg.Proxmox.TokenSecret = config.Secret(testTokenSecret)
+	cfg.Proxmox.ReadOnly = true
+	cfg.Proxmox.PollInterval = config.Duration(10 * time.Second)
+	cfg.Proxmox.TLS.CertFingerprint = "AA:BB"
+	cfg.Auth.Username = "labadmin"
+	cfg.Auth.PasswordHash = config.Secret("secret-hash-value")
+	cfg.Auth.SessionIdleTimeout = config.Duration(12 * time.Hour)
+	cfg.Auth.SessionMaxLifetime = config.Duration(72 * time.Hour)
+
+	info := buildSettingsInfo(cfg, "1.2.3")
+	if info.ProxmoxURL != "https://pve.lab.local:8006" {
+		t.Errorf("ProxmoxURL = %q, want sanitized origin", info.ProxmoxURL)
+	}
+	if info.TokenID != "labdeck@pve!ro" || !info.TokenConfigured {
+		t.Errorf("TokenID/TokenConfigured = (%q, %v)", info.TokenID, info.TokenConfigured)
+	}
+	if !info.ReadOnly || info.PollIntervalSeconds != 10 {
+		t.Errorf("ReadOnly/PollIntervalSeconds = (%v, %d)", info.ReadOnly, info.PollIntervalSeconds)
+	}
+	if info.TLSMode != "fingerprint" || !info.TLSFingerprintSet || info.TLSCACertSet || info.TLSInsecureSkipVerify {
+		t.Errorf("unexpected TLS settings: %+v", info)
+	}
+	if info.AuthUsername != "labadmin" || info.SessionIdleTimeout != "12h0m0s" || info.SessionMaxLifetime != "72h0m0s" {
+		t.Errorf("unexpected auth settings: %+v", info)
+	}
+	if info.Version != "1.2.3" {
+		t.Errorf("Version = %q, want 1.2.3", info.Version)
+	}
+
+	cfg.Proxmox.TLS.CertFingerprint = ""
+	cfg.Proxmox.TLS.CACertPath = "/etc/labdeck/ca.pem"
+	if got := buildSettingsInfo(cfg, "1.2.3").TLSMode; got != "ca_bundle" {
+		t.Errorf("TLSMode = %q, want ca_bundle", got)
+	}
+
+	cfg.Proxmox.TLS.CACertPath = ""
+	cfg.Proxmox.TLS.InsecureSkipVerify = true
+	if got := buildSettingsInfo(cfg, "1.2.3").TLSMode; got != "insecure_skip_verify" {
+		t.Errorf("TLSMode = %q, want insecure_skip_verify", got)
+	}
+
+	cfg.Proxmox.TLS.InsecureSkipVerify = false
+	if got := buildSettingsInfo(cfg, "1.2.3").TLSMode; got != "system_ca" {
+		t.Errorf("TLSMode = %q, want system_ca", got)
+	}
 }

@@ -22,7 +22,16 @@ function Invoke-LocalHttpGet {
     $request.Timeout = $TimeoutMs
     $request.ReadWriteTimeout = $TimeoutMs
 
-    $response = $request.GetResponse()
+    try {
+        $response = $request.GetResponse()
+    }
+    catch [System.Net.WebException] {
+        if ($null -eq $_.Exception.Response) {
+            throw
+        }
+        $response = $_.Exception.Response
+    }
+
     try {
         $statusCode = [int]$response.StatusCode
         $stream = $response.GetResponseStream()
@@ -113,6 +122,8 @@ $hadCgoEnabled = Test-Path Env:CGO_ENABLED
 $origCgoEnabled = if ($hadCgoEnabled) { $env:CGO_ENABLED } else { $null }
 $hadListen = Test-Path Env:LABDECK_LISTEN
 $origListen = if ($hadListen) { $env:LABDECK_LISTEN } else { $null }
+$hadAuthHash = Test-Path Env:LABDECK_AUTH_PASSWORD_HASH
+$origAuthHash = if ($hadAuthHash) { $env:LABDECK_AUTH_PASSWORD_HASH } else { $null }
 
 $tempDir = $null
 $proc = $null
@@ -197,6 +208,33 @@ try {
 
     $env:LABDECK_LISTEN = "127.0.0.1:18080"
 
+    $ephemeralPassword = "smoke-" + [guid]::NewGuid().ToString("N")
+    $hashPsi = New-Object System.Diagnostics.ProcessStartInfo
+    $hashPsi.FileName = $smokeExe
+    $hashPsi.Arguments = "hash-password"
+    $hashPsi.WorkingDirectory = $tempDir
+    $hashPsi.UseShellExecute = $false
+    $hashPsi.CreateNoWindow = $true
+    $hashPsi.RedirectStandardInput = $true
+    $hashPsi.RedirectStandardOutput = $true
+    $hashPsi.RedirectStandardError = $true
+
+    $hashProc = [System.Diagnostics.Process]::Start($hashPsi)
+    try {
+        $hashProc.StandardInput.WriteLine($ephemeralPassword)
+        $hashProc.StandardInput.Close()
+        $hashOut = $hashProc.StandardOutput.ReadToEnd()
+        $hashErr = $hashProc.StandardError.ReadToEnd()
+        $hashProc.WaitForExit()
+        if ($hashProc.ExitCode -ne 0) {
+            throw "labdeck.exe hash-password failed with exit code $($hashProc.ExitCode): $hashErr"
+        }
+        $env:LABDECK_AUTH_PASSWORD_HASH = $hashOut.Trim()
+    }
+    finally {
+        $hashProc.Dispose()
+    }
+
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $smokeExe
     $psi.WorkingDirectory = $tempDir
@@ -251,12 +289,13 @@ try {
     if ($healthOk) {
         try {
             $rootResp = Invoke-LocalHttpGet -Url "http://127.0.0.1:18080/" -TimeoutMs 2000
-            if ($rootResp.StatusCode -eq 200 -and ($rootResp.Content -match "LabDeck")) {
+            $apiResp = Invoke-LocalHttpGet -Url "http://127.0.0.1:18080/api/resources" -TimeoutMs 2000
+            if ($rootResp.StatusCode -eq 200 -and ($rootResp.Content -match "LabDeck") -and $apiResp.StatusCode -eq 401) {
                 $smokePass = $true
-                $smokeDetail = "HTTP 200 (/healthz & /)"
+                $smokeDetail = "200 (/healthz & /) + 401 (/api/resources)"
             }
             else {
-                $smokeDetail = "Unexpected / response (HTTP $($rootResp.StatusCode))"
+                $smokeDetail = "Unexpected responses (/ HTTP $($rootResp.StatusCode), /api/resources HTTP $($apiResp.StatusCode))"
             }
         }
         catch {
@@ -271,8 +310,8 @@ try {
     $results.Add([PSCustomObject]@{
         Metric     = "Smoke Test"
         Measured   = $smokeDetail
-        Target     = "200 ok + HTML"
-        HardLimit  = "200 ok + HTML"
+        Target     = "200 + HTML + 401 API"
+        HardLimit  = "200 + HTML + 401 API"
         Status     = if ($smokePass) { "PASS" } else { "FAIL" }
     })
 
@@ -319,6 +358,13 @@ finally {
     }
     else {
         Remove-Item Env:LABDECK_LISTEN -ErrorAction SilentlyContinue
+    }
+
+    if ($hadAuthHash) {
+        $env:LABDECK_AUTH_PASSWORD_HASH = $origAuthHash
+    }
+    else {
+        Remove-Item Env:LABDECK_AUTH_PASSWORD_HASH -ErrorAction SilentlyContinue
     }
 
     Pop-Location

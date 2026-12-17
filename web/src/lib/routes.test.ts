@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildGuestPath, buildProxmoxGuestUrl, parseAppRoute } from './routes.ts';
+import {
+  buildGuestPath,
+  buildProxmoxGuestUrl,
+  buildSettingsPath,
+  parseAppRoute,
+} from './routes.ts';
 
 test('parseAppRoute parses valid guest routes and tab query params', () => {
   assert.deepEqual(parseAppRoute('/guests/pve1/qemu/100', ''), {
@@ -85,11 +90,19 @@ test('parseAppRoute falls back to dashboard for /, unknown paths, and invalid pa
     ['/guests/pve1/qemu/100.5', ''],
     ['/guests/pve1/qemu/-100', ''],
     ['/guests/pve1/qemu/abc', ''],
+    ['/settings/foo', ''],
   ];
 
   for (const [pathname, search] of invalidCases) {
     assert.deepEqual(parseAppRoute(pathname, search), { kind: 'dashboard' }, pathname);
   }
+});
+
+test('parseAppRoute parses /settings routes and buildSettingsPath returns /settings', () => {
+  assert.deepEqual(parseAppRoute('/settings', ''), { kind: 'settings' });
+  assert.deepEqual(parseAppRoute('/settings/', ''), { kind: 'settings' });
+  assert.deepEqual(parseAppRoute('/settings', '?foo=bar'), { kind: 'settings' });
+  assert.equal(buildSettingsPath(), '/settings');
 });
 
 test('buildGuestPath constructs encoded paths and handles optional tab', () => {

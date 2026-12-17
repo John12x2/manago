@@ -87,6 +87,24 @@ func TestLoadDefaultsWhenConfigAbsent(t *testing.T) {
 	if cfg.Proxmox.TLS.InsecureSkipVerify {
 		t.Error("Proxmox.TLS.InsecureSkipVerify = true, want false")
 	}
+	if cfg.Auth.Username != "admin" {
+		t.Errorf("Auth.Username = %q, want %q", cfg.Auth.Username, "admin")
+	}
+	if cfg.Auth.PasswordHash != "" {
+		t.Errorf("Auth.PasswordHash = %q, want empty", cfg.Auth.PasswordHash.Raw())
+	}
+	if time.Duration(cfg.Auth.SessionIdleTimeout) != 24*time.Hour {
+		t.Errorf("Auth.SessionIdleTimeout = %v, want 24h", cfg.Auth.SessionIdleTimeout)
+	}
+	if time.Duration(cfg.Auth.SessionMaxLifetime) != 168*time.Hour {
+		t.Errorf("Auth.SessionMaxLifetime = %v, want 168h", cfg.Auth.SessionMaxLifetime)
+	}
+	if cfg.Auth.SecureCookie {
+		t.Error("Auth.SecureCookie = true, want false")
+	}
+	if cfg.Auth.TrustProxy {
+		t.Error("Auth.TrustProxy = true, want false")
+	}
 }
 
 func TestLoadErrorWhenExplicitPathMissing(t *testing.T) {
@@ -119,6 +137,13 @@ proxmox:
     insecure_skip_verify: false
     cert_fingerprint: "AA:BB:CC"
     ca_cert_path: "/etc/labdeck/ca.pem"
+auth:
+  username: "labadmin"
+  password_hash: "test-hash-aaaa-aaaa"
+  session_idle_timeout: "12h"
+  session_max_lifetime: "72h"
+  secure_cookie: true
+  trust_proxy: true
 log:
   level: "DEBUG"
 `
@@ -157,6 +182,24 @@ log:
 	}
 	if cfg.Proxmox.TLS.CACertPath != "/etc/labdeck/ca.pem" {
 		t.Errorf("CACertPath = %q", cfg.Proxmox.TLS.CACertPath)
+	}
+	if cfg.Auth.Username != "labadmin" {
+		t.Errorf("Auth.Username = %q, want labadmin", cfg.Auth.Username)
+	}
+	if cfg.Auth.PasswordHash.Raw() != "test-hash-aaaa-aaaa" {
+		t.Errorf("Auth.PasswordHash.Raw() = %q, want test-hash-aaaa-aaaa", cfg.Auth.PasswordHash.Raw())
+	}
+	if time.Duration(cfg.Auth.SessionIdleTimeout) != 12*time.Hour {
+		t.Errorf("Auth.SessionIdleTimeout = %v, want 12h", cfg.Auth.SessionIdleTimeout)
+	}
+	if time.Duration(cfg.Auth.SessionMaxLifetime) != 72*time.Hour {
+		t.Errorf("Auth.SessionMaxLifetime = %v, want 72h", cfg.Auth.SessionMaxLifetime)
+	}
+	if !cfg.Auth.SecureCookie {
+		t.Error("Auth.SecureCookie = false, want true")
+	}
+	if !cfg.Auth.TrustProxy {
+		t.Error("Auth.TrustProxy = false, want true")
 	}
 	if cfg.Log.Level != "debug" {
 		t.Errorf("Log.Level = %q, want normalized %q", cfg.Log.Level, "debug")
@@ -197,6 +240,13 @@ proxmox:
     insecure_skip_verify: false
     cert_fingerprint: "OLD"
     ca_cert_path: "/old/ca.pem"
+auth:
+  username: "oldadmin"
+  password_hash: "old-hash-value"
+  session_idle_timeout: "1h"
+  session_max_lifetime: "2h"
+  secure_cookie: false
+  trust_proxy: false
 log:
   level: "info"
 `
@@ -215,6 +265,12 @@ log:
 	t.Setenv("LABDECK_PROXMOX_TLS_INSECURE_SKIP_VERIFY", "true")
 	t.Setenv("LABDECK_PROXMOX_TLS_CERT_FINGERPRINT", "NEW-FP")
 	t.Setenv("LABDECK_PROXMOX_TLS_CA_CERT_PATH", "/new/ca.pem")
+	t.Setenv("LABDECK_AUTH_USERNAME", "newadmin")
+	t.Setenv("LABDECK_AUTH_PASSWORD_HASH", "new-hash-value")
+	t.Setenv("LABDECK_AUTH_SESSION_IDLE_TIMEOUT", "6h")
+	t.Setenv("LABDECK_AUTH_SESSION_MAX_LIFETIME", "48h")
+	t.Setenv("LABDECK_AUTH_SECURE_COOKIE", "true")
+	t.Setenv("LABDECK_AUTH_TRUST_PROXY", "true")
 	t.Setenv("LABDECK_LOG_LEVEL", "WARN")
 
 	cfg, err := Load(path, true, nil)
@@ -251,6 +307,24 @@ log:
 	}
 	if cfg.Proxmox.TLS.CACertPath != "/new/ca.pem" {
 		t.Errorf("CACertPath = %q, want /new/ca.pem", cfg.Proxmox.TLS.CACertPath)
+	}
+	if cfg.Auth.Username != "newadmin" {
+		t.Errorf("Auth.Username = %q, want newadmin", cfg.Auth.Username)
+	}
+	if cfg.Auth.PasswordHash.Raw() != "new-hash-value" {
+		t.Errorf("Auth.PasswordHash.Raw() = %q, want new-hash-value", cfg.Auth.PasswordHash.Raw())
+	}
+	if time.Duration(cfg.Auth.SessionIdleTimeout) != 6*time.Hour {
+		t.Errorf("Auth.SessionIdleTimeout = %v, want 6h", cfg.Auth.SessionIdleTimeout)
+	}
+	if time.Duration(cfg.Auth.SessionMaxLifetime) != 48*time.Hour {
+		t.Errorf("Auth.SessionMaxLifetime = %v, want 48h", cfg.Auth.SessionMaxLifetime)
+	}
+	if !cfg.Auth.SecureCookie {
+		t.Error("Auth.SecureCookie = false, want true")
+	}
+	if !cfg.Auth.TrustProxy {
+		t.Error("Auth.TrustProxy = false, want true")
 	}
 	if cfg.Log.Level != "warn" {
 		t.Errorf("Log.Level = %q, want warn", cfg.Log.Level)
@@ -306,6 +380,43 @@ func TestValidationErrors(t *testing.T) {
 				c.Server.Listen = "   "
 			},
 		},
+		{
+			name: "auth username exceeds max length",
+			mutate: func(c *Config) {
+				c.Auth.Username = strings.Repeat("a", 65)
+			},
+		},
+		{
+			name: "auth username contains whitespace",
+			mutate: func(c *Config) {
+				c.Auth.Username = "bad user"
+			},
+		},
+		{
+			name: "auth username contains control char",
+			mutate: func(c *Config) {
+				c.Auth.Username = "bad\x00user"
+			},
+		},
+		{
+			name: "session idle timeout below 1m",
+			mutate: func(c *Config) {
+				c.Auth.SessionIdleTimeout = Duration(30 * time.Second)
+			},
+		},
+		{
+			name: "session max lifetime less than idle timeout",
+			mutate: func(c *Config) {
+				c.Auth.SessionIdleTimeout = Duration(12 * time.Hour)
+				c.Auth.SessionMaxLifetime = Duration(6 * time.Hour)
+			},
+		},
+		{
+			name: "session max lifetime exceeds 30 days",
+			mutate: func(c *Config) {
+				c.Auth.SessionMaxLifetime = Duration(31 * 24 * time.Hour)
+			},
+		},
 	}
 
 	for _, tc := range tests {
@@ -314,6 +425,40 @@ func TestValidationErrors(t *testing.T) {
 			tc.mutate(cfg)
 			if err := cfg.Validate(); err == nil {
 				t.Fatalf("Validate() succeeded for %s, want error", tc.name)
+			}
+		})
+	}
+
+	t.Run("blank auth username defaults to admin", func(t *testing.T) {
+		cfg := Default()
+		cfg.Auth.Username = "   "
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate() failed: %v", err)
+		}
+		if cfg.Auth.Username != "admin" {
+			t.Errorf("Auth.Username = %q, want admin", cfg.Auth.Username)
+		}
+	})
+}
+
+func TestInvalidAuthEnvOverrides(t *testing.T) {
+	cases := []struct {
+		envKey string
+		envVal string
+	}{
+		{envKey: "LABDECK_AUTH_SESSION_IDLE_TIMEOUT", envVal: "not-a-duration"},
+		{envKey: "LABDECK_AUTH_SESSION_MAX_LIFETIME", envVal: "not-a-duration"},
+		{envKey: "LABDECK_AUTH_SECURE_COOKIE", envVal: "not-a-bool"},
+		{envKey: "LABDECK_AUTH_TRUST_PROXY", envVal: "not-a-bool"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.envKey, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			t.Setenv("LABDECK_CONFIG", "")
+			t.Setenv(tc.envKey, tc.envVal)
+			if _, err := Load("", false, nil); err == nil {
+				t.Fatalf("Load succeeded with %s=%q, want error", tc.envKey, tc.envVal)
 			}
 		})
 	}
@@ -381,6 +526,42 @@ func TestSecretRedaction(t *testing.T) {
 	}
 	if !strings.Contains(string(yamlBytes), `token: '[REDACTED]'`) && !strings.Contains(string(yamlBytes), `token: "[REDACTED]"`) && !strings.Contains(string(yamlBytes), `token: [REDACTED]`) {
 		t.Errorf("yaml.Marshal missing redacted marker: %s", string(yamlBytes))
+	}
+
+	cfg := Default()
+	const rawHash = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0c2FsdA$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g"
+	cfg.Auth.PasswordHash = Secret(rawHash)
+
+	var cfgLogBuf bytes.Buffer
+	cfgLogger := slog.New(slog.NewJSONHandler(&cfgLogBuf, nil))
+	cfgLogger.Info("auth config", "auth", cfg.Auth)
+	if strings.Contains(cfgLogBuf.String(), rawHash) {
+		t.Fatalf("slog output leaked Auth.PasswordHash: %s", cfgLogBuf.String())
+	}
+	if !strings.Contains(cfgLogBuf.String(), "[REDACTED]") {
+		t.Errorf("slog output missing redacted marker for Auth.PasswordHash: %s", cfgLogBuf.String())
+	}
+
+	authJSON, err := json.Marshal(cfg.Auth)
+	if err != nil {
+		t.Fatalf("json.Marshal(cfg.Auth) failed: %v", err)
+	}
+	if strings.Contains(string(authJSON), rawHash) {
+		t.Fatalf("json.Marshal leaked Auth.PasswordHash: %s", string(authJSON))
+	}
+	if !strings.Contains(string(authJSON), `"[REDACTED]"`) {
+		t.Errorf("json.Marshal missing redacted marker for Auth.PasswordHash: %s", string(authJSON))
+	}
+
+	authYAML, err := yaml.Marshal(cfg.Auth)
+	if err != nil {
+		t.Fatalf("yaml.Marshal(cfg.Auth) failed: %v", err)
+	}
+	if strings.Contains(string(authYAML), rawHash) {
+		t.Fatalf("yaml.Marshal leaked Auth.PasswordHash: %s", string(authYAML))
+	}
+	if !strings.Contains(string(authYAML), "[REDACTED]") {
+		t.Errorf("yaml.Marshal missing redacted marker for Auth.PasswordHash: %s", string(authYAML))
 	}
 }
 

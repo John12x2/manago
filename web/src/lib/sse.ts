@@ -4,6 +4,7 @@ import type { Snapshot, StreamState } from './types.ts';
 export function connectEvents(
   onSnapshot: (snap: Snapshot) => void,
   onStateChange: (state: StreamState) => void,
+  onError?: () => void,
 ): () => void {
   onStateChange('connecting');
 
@@ -26,6 +27,7 @@ export function connectEvents(
 
   const handleError = (): void => {
     onStateChange('reconnecting');
+    onError?.();
   };
 
   es.addEventListener('open', handleOpen);

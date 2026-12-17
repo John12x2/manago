@@ -2,6 +2,7 @@ import type { GuestDetailTab } from './types.ts';
 
 export type AppRoute =
   | { kind: 'dashboard' }
+  | { kind: 'settings' }
   | { kind: 'guest'; node: string; type: 'qemu' | 'lxc'; vmid: number; tab: GuestDetailTab };
 
 const GUEST_PATH_RE = /^\/guests\/([A-Za-z0-9][A-Za-z0-9-]{0,62})\/(qemu|lxc)\/([1-9]\d{2,8})$/;
@@ -14,6 +15,10 @@ function isValidVMID(vmid: number): boolean {
 
 /** Parses browser pathname and search query into a validated AppRoute. */
 export function parseAppRoute(pathname: string, search: string): AppRoute {
+  if (pathname === '/settings' || pathname === '/settings/') {
+    return { kind: 'settings' };
+  }
+
   const match = GUEST_PATH_RE.exec(pathname);
   if (!match) {
     return { kind: 'dashboard' };
@@ -39,6 +44,11 @@ export function parseAppRoute(pathname: string, search: string): AppRoute {
     vmid,
     tab,
   };
+}
+
+/** Builds the LabDeck settings SPA path. */
+export function buildSettingsPath(): string {
+  return '/settings';
 }
 
 /** Builds a LabDeck guest detail SPA path, appending ?tab=<tab> for non-overview tabs. */

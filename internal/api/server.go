@@ -11,6 +11,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"labdeck/internal/auth"
 	"labdeck/internal/events"
 	"labdeck/internal/proxmox"
 )
@@ -48,6 +50,8 @@ type EventsProvider interface {
 // ProxmoxController executes power control, guest inspection, snapshot, backup, and task calls against Proxmox VE.
 type ProxmoxController interface {
 	BaseURL() string
+	Version(ctx context.Context) (proxmox.VersionInfo, error)
+	ClusterResources(ctx context.Context) ([]proxmox.Resource, error)
 	PowerAction(ctx context.Context, node string, guestType proxmox.GuestType, vmid int, action proxmox.PowerAction) (string, error)
 	ClusterTasks(ctx context.Context) ([]proxmox.ClusterTask, error)
 	TaskStatus(ctx context.Context, node, upid string) (proxmox.TaskStatus, error)
@@ -69,6 +73,74 @@ type ProxmoxController interface {
 // TaskTracker is optionally implemented by an EventsProvider to track transient power transitions.
 type TaskTracker interface {
 	TrackTask(node string, guestType proxmox.GuestType, vmid int, action proxmox.PowerAction, upid string)
+}
+
+// AuthOptions configures single-admin authentication, session management, and proxy trust behavior.
+type AuthOptions struct {
+	Username     string
+	PasswordHash string
+	Store        *auth.Store
+	RateLimiter  *auth.RateLimiter
+	SecureCookie bool
+	TrustProxy   bool
+}
+
+// SettingsInfo holds display-safe runtime settings exposed by GET /api/settings.
+type SettingsInfo struct {
+	ProxmoxURL            string `json:"proxmox_url"`
+	TokenID               string `json:"token_id"`
+	TokenConfigured       bool   `json:"token_configured"`
+	ReadOnly              bool   `json:"read_only"`
+	PollIntervalSeconds   int    `json:"poll_interval_seconds"`
+	TLSMode               string `json:"tls_mode"`
+	TLSInsecureSkipVerify bool   `json:"tls_insecure_skip_verify"`
+	TLSFingerprintSet     bool   `json:"tls_fingerprint_set"`
+	TLSCACertSet          bool   `json:"tls_ca_cert_set"`
+	Version               string `json:"version"`
+	AuthUsername          string `json:"auth_username"`
+	SessionIdleTimeout    string `json:"session_idle_timeout"`
+	SessionMaxLifetime    string `json:"session_max_lifetime"`
+}
+
+// RouterConfig configures the LabDeck HTTP router.
+type RouterConfig struct {
+	StaticFS          fs.FS
+	Version           string
+	Provider          EventsProvider
+	Controller        ProxmoxController
+	ReadOnly          bool
+	Logger            *slog.Logger
+	Auth              *AuthOptions
+	Settings          SettingsInfo
+	KeepaliveInterval time.Duration
+}
+
+type loginRequest struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
+type authSessionResponse struct {
+	Username  string `json:"username"`
+	CSRFToken string `json:"csrf_token"`
+	ReadOnly  bool   `json:"read_only"`
+	ExpiresAt string `json:"expires_at"`
+}
+
+type logoutResponse struct {
+	Status string `json:"status"`
+}
+
+type testConnectionResponse struct {
+	OK             bool   `json:"ok"`
+	LatencyMS      int64  `json:"latency_ms"`
+	ProxmoxVersion string `json:"proxmox_version,omitempty"`
+	ProxmoxRelease string `json:"proxmox_release,omitempty"`
+	NodeCount      int    `json:"node_count"`
+	GuestCount     int    `json:"guest_count"`
+	ErrorCode      string `json:"error_code,omitempty"`
+	Message        string `json:"message,omitempty"`
+	Hint           string `json:"hint,omitempty"`
 }
 
 type healthResponse struct {
@@ -309,65 +381,378 @@ func (w *statusResponseWriter) Unwrap() http.ResponseWriter {
 }
 
 // NewRouter builds the LabDeck HTTP router with security headers, request logging,
-// panic recovery, /healthz, /api/resources, /api/events, power/bulk/task endpoints,
+// panic recovery, authentication, CSRF protection, /healthz, /api/* endpoints,
 // /api/* 404 JSON responses, and the SPA static handler.
-func NewRouter(
-	staticFS fs.FS,
-	version string,
-	provider EventsProvider,
-	controller ProxmoxController,
-	readOnly bool,
-	logger *slog.Logger,
-) http.Handler {
-	return newRouterWithKeepalive(staticFS, version, provider, controller, readOnly, logger, defaultSSEKeepaliveInterval)
+func NewRouter(cfg RouterConfig) http.Handler {
+	return newRouterWithKeepalive(cfg)
 }
 
-func newRouterWithKeepalive(
-	staticFS fs.FS,
-	version string,
-	provider EventsProvider,
-	controller ProxmoxController,
-	readOnly bool,
-	logger *slog.Logger,
-	keepaliveInterval time.Duration,
-) http.Handler {
+func newRouterWithKeepalive(cfg RouterConfig) http.Handler {
+	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
+	provider := cfg.Provider
 	if provider == nil {
-		provider = events.NewHub(nil, 5*time.Second, readOnly, logger)
+		provider = events.NewHub(nil, 5*time.Second, cfg.ReadOnly, logger)
 	}
+	keepaliveInterval := cfg.KeepaliveInterval
 	if keepaliveInterval <= 0 {
 		keepaliveInterval = defaultSSEKeepaliveInterval
 	}
 	tracker, _ := provider.(TaskTracker)
+
+	var trustProxy bool
+	var rateLimiter *auth.RateLimiter
+	if cfg.Auth != nil {
+		trustProxy = cfg.Auth.TrustProxy
+		rateLimiter = cfg.Auth.RateLimiter
+		if rateLimiter == nil {
+			rateLimiter = auth.NewRateLimiter()
+		}
+	}
+
+	settings := cfg.Settings
+	if settings.Version == "" {
+		settings.Version = cfg.Version
+	}
+	if settings.AuthUsername == "" && cfg.Auth != nil {
+		settings.AuthUsername = cfg.Auth.Username
+	}
+	if cfg.ReadOnly {
+		settings.ReadOnly = true
+	}
 
 	r := chi.NewRouter()
 	r.Use(securityHeadersMiddleware)
 	r.Use(requestLoggerMiddleware(logger))
 	r.Use(panicRecoveryMiddleware(logger))
 
-	r.Get("/healthz", healthzHandler(version))
-	r.Get("/api/resources", resourcesHandler(provider))
-	r.Get("/api/events", eventsHandler(provider, keepaliveInterval))
-	r.Post("/api/nodes/{node}/{type}/{vmid}/power", powerActionHandler(controller, tracker, readOnly, logger))
-	r.Get("/api/nodes/{node}/{type}/{vmid}/detail", guestDetailHandler(controller))
-	r.Get("/api/nodes/{node}/{type}/{vmid}/rrddata", guestRRDHandler(controller))
-	r.Get("/api/nodes/{node}/{type}/{vmid}/snapshots", listSnapshotsHandler(controller))
-	r.Post("/api/nodes/{node}/{type}/{vmid}/snapshots", createSnapshotHandler(controller, readOnly, logger))
-	r.Post("/api/nodes/{node}/{type}/{vmid}/snapshots/{snapname}/rollback", rollbackSnapshotHandler(controller, readOnly, logger))
-	r.Delete("/api/nodes/{node}/{type}/{vmid}/snapshots/{snapname}", deleteSnapshotHandler(controller, readOnly, logger))
-	r.Get("/api/nodes/{node}/{type}/{vmid}/backups", listBackupsHandler(controller))
-	r.Post("/api/nodes/{node}/{type}/{vmid}/backups", createBackupHandler(controller, readOnly, logger))
-	r.Post("/api/bulk/power", bulkPowerHandler(controller, tracker, readOnly, logger))
-	r.Get("/api/tasks", tasksHandler(controller))
-	r.Get("/api/nodes/{node}/tasks/{upid}/status", taskStatusHandler(controller))
-	r.Get("/api/nodes/{node}/tasks/{upid}/log", taskLogHandler(controller))
-	r.HandleFunc("/api", apiNotFoundHandler)
-	r.HandleFunc("/api/*", apiNotFoundHandler)
-	r.NotFound(spaHandler(staticFS))
+	r.Get("/healthz", healthzHandler(cfg.Version))
+	r.Post("/api/auth/login", loginHandler(cfg.Auth, cfg.ReadOnly, rateLimiter, logger))
+
+	r.Route("/api", func(api chi.Router) {
+		api.Use(requireAuthMiddleware(cfg.Auth))
+		api.Use(auth.CSRFMiddleware(trustProxy, csrfErrorHandler))
+
+		api.Get("/auth/me", authMeHandler(cfg.ReadOnly))
+		api.Post("/auth/logout", logoutHandler(cfg.Auth, trustProxy, logger))
+		api.Get("/settings", settingsHandler(settings))
+		api.Post("/settings/test-connection", testConnectionHandler(cfg.Controller, trustProxy, logger))
+
+		api.Get("/resources", resourcesHandler(provider))
+		api.Get("/events", eventsHandler(provider, keepaliveInterval))
+		api.Post("/nodes/{node}/{type}/{vmid}/power", powerActionHandler(cfg.Controller, tracker, cfg.ReadOnly, trustProxy, logger))
+		api.Get("/nodes/{node}/{type}/{vmid}/detail", guestDetailHandler(cfg.Controller))
+		api.Get("/nodes/{node}/{type}/{vmid}/rrddata", guestRRDHandler(cfg.Controller))
+		api.Get("/nodes/{node}/{type}/{vmid}/snapshots", listSnapshotsHandler(cfg.Controller))
+		api.Post("/nodes/{node}/{type}/{vmid}/snapshots", createSnapshotHandler(cfg.Controller, cfg.ReadOnly, trustProxy, logger))
+		api.Post("/nodes/{node}/{type}/{vmid}/snapshots/{snapname}/rollback", rollbackSnapshotHandler(cfg.Controller, cfg.ReadOnly, trustProxy, logger))
+		api.Delete("/nodes/{node}/{type}/{vmid}/snapshots/{snapname}", deleteSnapshotHandler(cfg.Controller, cfg.ReadOnly, trustProxy, logger))
+		api.Get("/nodes/{node}/{type}/{vmid}/backups", listBackupsHandler(cfg.Controller))
+		api.Post("/nodes/{node}/{type}/{vmid}/backups", createBackupHandler(cfg.Controller, cfg.ReadOnly, trustProxy, logger))
+		api.Post("/bulk/power", bulkPowerHandler(cfg.Controller, tracker, cfg.ReadOnly, trustProxy, logger))
+		api.Get("/tasks", tasksHandler(cfg.Controller))
+		api.Get("/nodes/{node}/tasks/{upid}/status", taskStatusHandler(cfg.Controller))
+		api.Get("/nodes/{node}/tasks/{upid}/log", taskLogHandler(cfg.Controller))
+
+		api.HandleFunc("/", apiNotFoundHandler)
+		api.NotFound(apiNotFoundHandler)
+	})
+
+	r.NotFound(spaHandler(cfg.StaticFS))
 
 	return r
+}
+
+func isAuthConfigured(authCfg *AuthOptions) bool {
+	return authCfg != nil &&
+		authCfg.Store != nil &&
+		authCfg.Username != "" &&
+		authCfg.PasswordHash != ""
+}
+
+func requireAuthMiddleware(authCfg *AuthOptions) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !isAuthConfigured(authCfg) {
+				w.Header().Set("Cache-Control", "no-store")
+				writeError(w, http.StatusUnauthorized, "authentication required")
+				return
+			}
+
+			cookie, err := r.Cookie(auth.CookieName)
+			if err != nil || cookie == nil || cookie.Value == "" {
+				w.Header().Set("Cache-Control", "no-store")
+				writeError(w, http.StatusUnauthorized, "authentication required")
+				return
+			}
+
+			sess, ok := authCfg.Store.Get(cookie.Value)
+			if !ok || sess == nil {
+				w.Header().Set("Cache-Control", "no-store")
+				writeError(w, http.StatusUnauthorized, "authentication required")
+				return
+			}
+
+			ctx := auth.WithSession(r.Context(), sess)
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}
+}
+
+func csrfErrorHandler(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	writeError(w, http.StatusForbidden, "CSRF validation failed")
+}
+
+func auditActor(r *http.Request, trustProxy bool) (string, string) {
+	user := "unknown"
+	if sess, ok := auth.SessionFromContext(r.Context()); ok && sess.Username != "" {
+		user = sess.Username
+	}
+	return user, auth.ClientIP(r, trustProxy)
+}
+
+func loginHandler(
+	authCfg *AuthOptions,
+	readOnly bool,
+	rateLimiter *auth.RateLimiter,
+	logger *slog.Logger,
+) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+
+		if !isAuthConfigured(authCfg) {
+			writeError(w, http.StatusServiceUnavailable, "authentication not configured")
+			return
+		}
+
+		ip := auth.ClientIP(r, authCfg.TrustProxy)
+		if !auth.CheckOrigin(r, authCfg.TrustProxy) {
+			writeError(w, http.StatusForbidden, "cross-origin request blocked")
+			return
+		}
+
+		if rateLimiter != nil {
+			if allowed, retryAfter := rateLimiter.Allow(ip); !allowed {
+				secs := max(1, int(math.Ceil(retryAfter.Seconds())))
+				w.Header().Set("Retry-After", strconv.Itoa(secs))
+				logger.Info("audit",
+					"action", "auth_login",
+					"remote_ip", ip,
+					"result", "rate_limited",
+				)
+				writeError(w, http.StatusTooManyRequests, "too many login attempts, try again later")
+				return
+			}
+		}
+
+		var req loginRequest
+		if status, errMsg := decodeStrictJSON(w, r, &req); status != 0 {
+			writeError(w, status, errMsg)
+			return
+		}
+
+		username := strings.TrimSpace(req.Username)
+		if username == "" || req.Password == "" {
+			if rateLimiter != nil {
+				rateLimiter.RecordFailure(ip)
+			}
+			logger.Info("audit",
+				"action", "auth_login",
+				"remote_ip", ip,
+				"result", "invalid_credentials",
+			)
+			writeError(w, http.StatusUnauthorized, "invalid username or password")
+			return
+		}
+
+		if !auth.VerifyCredentials(username, req.Password, authCfg.Username, authCfg.PasswordHash) {
+			if rateLimiter != nil {
+				rateLimiter.RecordFailure(ip)
+			}
+			logger.Info("audit",
+				"action", "auth_login",
+				"remote_ip", ip,
+				"result", "invalid_credentials",
+			)
+			writeError(w, http.StatusUnauthorized, "invalid username or password")
+			return
+		}
+
+		if rateLimiter != nil {
+			rateLimiter.RecordSuccess(ip)
+		}
+
+		sess, err := authCfg.Store.Create(authCfg.Username)
+		if err != nil {
+			logger.Error("session creation failed")
+			writeError(w, http.StatusInternalServerError, "internal server error")
+			return
+		}
+
+		auth.SetSessionCookie(w, sess, authCfg.SecureCookie)
+		logger.Info("audit",
+			"action", "auth_login",
+			"user", sess.Username,
+			"remote_ip", ip,
+			"result", "success",
+		)
+
+		writeJSON(w, http.StatusOK, authSessionResponse{
+			Username:  sess.Username,
+			CSRFToken: sess.CSRFToken,
+			ReadOnly:  readOnly,
+			ExpiresAt: sess.AbsoluteExpiry.UTC().Format(time.RFC3339),
+		})
+	}
+}
+
+func authMeHandler(readOnly bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		sess, ok := auth.SessionFromContext(r.Context())
+		if !ok || sess == nil {
+			writeError(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+		writeJSON(w, http.StatusOK, authSessionResponse{
+			Username:  sess.Username,
+			CSRFToken: sess.CSRFToken,
+			ReadOnly:  readOnly,
+			ExpiresAt: sess.AbsoluteExpiry.UTC().Format(time.RFC3339),
+		})
+	}
+}
+
+func logoutHandler(authCfg *AuthOptions, trustProxy bool, logger *slog.Logger) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		sess, ok := auth.SessionFromContext(r.Context())
+		if !ok || sess == nil {
+			writeError(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+
+		ip := auth.ClientIP(r, trustProxy)
+		if authCfg != nil && authCfg.Store != nil {
+			authCfg.Store.Delete(sess.ID)
+		}
+		secure := authCfg != nil && authCfg.SecureCookie
+		auth.ClearSessionCookie(w, secure)
+
+		logger.Info("audit",
+			"action", "auth_logout",
+			"user", sess.Username,
+			"remote_ip", ip,
+			"result", "success",
+		)
+		writeJSON(w, http.StatusOK, logoutResponse{Status: "ok"})
+	}
+}
+
+func settingsHandler(settings SettingsInfo) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, settings)
+	}
+}
+
+func testConnectionHandler(
+	controller ProxmoxController,
+	trustProxy bool,
+	logger *slog.Logger,
+) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		user, remoteIP := auditActor(r, trustProxy)
+		start := time.Now()
+
+		if controller == nil {
+			logger.Info("audit",
+				"action", "settings_test_connection",
+				"user", user,
+				"remote_ip", remoteIP,
+				"result", "unconfigured",
+			)
+			writeJSON(w, http.StatusOK, testConnectionResponse{
+				OK:        false,
+				LatencyMS: time.Since(start).Milliseconds(),
+				ErrorCode: "unconfigured",
+				Message:   "Proxmox connection not configured",
+				Hint:      "Set proxmox.url, proxmox.token_id, and proxmox.token_secret in config.yaml and restart LabDeck.",
+			})
+			return
+		}
+
+		ver, err := controller.Version(r.Context())
+		var resources []proxmox.Resource
+		if err == nil {
+			resources, err = controller.ClusterResources(r.Context())
+		}
+		latencyMS := time.Since(start).Milliseconds()
+
+		if err != nil {
+			errorCode, message, hint := classifyConnectionError(err)
+			logger.Info("audit",
+				"action", "settings_test_connection",
+				"user", user,
+				"remote_ip", remoteIP,
+				"result", errorCode,
+			)
+			writeJSON(w, http.StatusOK, testConnectionResponse{
+				OK:        false,
+				LatencyMS: latencyMS,
+				ErrorCode: errorCode,
+				Message:   message,
+				Hint:      hint,
+			})
+			return
+		}
+
+		nodeCount := 0
+		guestCount := 0
+		for _, res := range resources {
+			switch {
+			case res.Type == "node":
+				nodeCount++
+			case res.IsGuest():
+				guestCount++
+			}
+		}
+
+		logger.Info("audit",
+			"action", "settings_test_connection",
+			"user", user,
+			"remote_ip", remoteIP,
+			"result", "ok",
+		)
+		writeJSON(w, http.StatusOK, testConnectionResponse{
+			OK:             true,
+			LatencyMS:      latencyMS,
+			ProxmoxVersion: ver.Version,
+			ProxmoxRelease: ver.Release,
+			NodeCount:      nodeCount,
+			GuestCount:     guestCount,
+		})
+	}
+}
+
+func classifyConnectionError(err error) (errorCode, message, hint string) {
+	_, message = mapProxmoxError(err)
+	switch {
+	case errors.Is(err, proxmox.ErrTLS):
+		return "tls_error", message, "Verify the Proxmox TLS certificate or configure proxmox.tls.cert_fingerprint or proxmox.tls.ca_cert_path in config.yaml."
+	case errors.Is(err, proxmox.ErrUnauthorized):
+		return "bad_token", message, "Check proxmox.token_id and proxmox.token_secret in config.yaml and verify the API token is active in Proxmox VE."
+	case errors.Is(err, proxmox.ErrForbidden):
+		return "insufficient_permission", message, "Grant the API token at least the PVEAuditor role and required privilege permissions in Proxmox VE."
+	case errors.Is(err, proxmox.ErrUnreachable):
+		return "unreachable", message, "Check that proxmox.url is correct, port 8006 is reachable from LabDeck, and no firewall is blocking the connection."
+	default:
+		return "upstream_error", message, "Check the Proxmox VE host status and LabDeck server logs for details."
+	}
 }
 
 func securityHeadersMiddleware(next http.Handler) http.Handler {
@@ -514,9 +899,11 @@ func powerActionHandler(
 	controller ProxmoxController,
 	tracker TaskTracker,
 	readOnly bool,
+	trustProxy bool,
 	logger *slog.Logger,
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		user, remoteIP := auditActor(r, trustProxy)
 		var req powerActionRequest
 		if status, errMsg := decodeStrictJSON(w, r, &req); status != 0 {
 			writeJSON(w, status, errorResponse{Error: errMsg})
@@ -549,6 +936,8 @@ func powerActionHandler(
 		if readOnly {
 			logger.Info("audit",
 				"action", action,
+				"user", user,
+				"remote_ip", remoteIP,
 				"node", node,
 				"type", guestType,
 				"vmid", vmid,
@@ -567,6 +956,8 @@ func powerActionHandler(
 			status, safeMsg := mapProxmoxError(err)
 			logger.Info("audit",
 				"action", action,
+				"user", user,
+				"remote_ip", remoteIP,
 				"node", node,
 				"type", guestType,
 				"vmid", vmid,
@@ -579,6 +970,8 @@ func powerActionHandler(
 
 		logger.Info("audit",
 			"action", action,
+			"user", user,
+			"remote_ip", remoteIP,
 			"node", node,
 			"type", guestType,
 			"vmid", vmid,
@@ -603,9 +996,11 @@ func bulkPowerHandler(
 	controller ProxmoxController,
 	tracker TaskTracker,
 	readOnly bool,
+	trustProxy bool,
 	logger *slog.Logger,
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		user, remoteIP := auditActor(r, trustProxy)
 		var req bulkPowerRequest
 		if status, errMsg := decodeStrictJSON(w, r, &req); status != 0 {
 			writeJSON(w, status, errorResponse{Error: errMsg})
@@ -642,6 +1037,8 @@ func bulkPowerHandler(
 		if readOnly {
 			logger.Info("audit",
 				"action", action,
+				"user", user,
+				"remote_ip", remoteIP,
 				"targets", len(req.Targets),
 				"result", "blocked_read_only",
 			)
@@ -683,6 +1080,8 @@ func bulkPowerHandler(
 					_, safeMsg := mapProxmoxError(err)
 					logger.Info("audit",
 						"action", action,
+						"user", user,
+						"remote_ip", remoteIP,
 						"node", target.Node,
 						"type", guestType,
 						"vmid", target.VMID,
@@ -701,6 +1100,8 @@ func bulkPowerHandler(
 
 				logger.Info("audit",
 					"action", action,
+					"user", user,
+					"remote_ip", remoteIP,
 					"node", target.Node,
 					"type", guestType,
 					"vmid", target.VMID,
@@ -983,9 +1384,11 @@ func listSnapshotsHandler(controller ProxmoxController) http.HandlerFunc {
 func createSnapshotHandler(
 	controller ProxmoxController,
 	readOnly bool,
+	trustProxy bool,
 	logger *slog.Logger,
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		user, remoteIP := auditActor(r, trustProxy)
 		node, guestType, vmid, errMsg := validateGuestPathParams(r)
 		if errMsg != "" {
 			writeError(w, http.StatusBadRequest, errMsg)
@@ -1010,6 +1413,8 @@ func createSnapshotHandler(
 		if readOnly {
 			logger.Info("audit",
 				"action", "snapshot_create",
+				"user", user,
+				"remote_ip", remoteIP,
 				"node", node,
 				"type", guestType,
 				"vmid", vmid,
@@ -1034,6 +1439,8 @@ func createSnapshotHandler(
 			status, safeMsg := mapProxmoxError(err)
 			logger.Info("audit",
 				"action", "snapshot_create",
+				"user", user,
+				"remote_ip", remoteIP,
 				"node", node,
 				"type", guestType,
 				"vmid", vmid,
@@ -1047,6 +1454,8 @@ func createSnapshotHandler(
 
 		logger.Info("audit",
 			"action", "snapshot_create",
+			"user", user,
+			"remote_ip", remoteIP,
 			"node", node,
 			"type", guestType,
 			"vmid", vmid,
@@ -1069,9 +1478,10 @@ func createSnapshotHandler(
 func rollbackSnapshotHandler(
 	controller ProxmoxController,
 	readOnly bool,
+	trustProxy bool,
 	logger *slog.Logger,
 ) http.HandlerFunc {
-	return snapshotActionHandler(controller, "snapshot_rollback", readOnly, logger, func(
+	return snapshotActionHandler(controller, "snapshot_rollback", readOnly, trustProxy, logger, func(
 		ctx context.Context,
 		ctrl ProxmoxController,
 		node string,
@@ -1086,9 +1496,10 @@ func rollbackSnapshotHandler(
 func deleteSnapshotHandler(
 	controller ProxmoxController,
 	readOnly bool,
+	trustProxy bool,
 	logger *slog.Logger,
 ) http.HandlerFunc {
-	return snapshotActionHandler(controller, "snapshot_delete", readOnly, logger, func(
+	return snapshotActionHandler(controller, "snapshot_delete", readOnly, trustProxy, logger, func(
 		ctx context.Context,
 		ctrl ProxmoxController,
 		node string,
@@ -1104,10 +1515,12 @@ func snapshotActionHandler(
 	controller ProxmoxController,
 	action string,
 	readOnly bool,
+	trustProxy bool,
 	logger *slog.Logger,
 	execFn func(ctx context.Context, ctrl ProxmoxController, node string, guestType proxmox.GuestType, vmid int, snapname string) (string, error),
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		user, remoteIP := auditActor(r, trustProxy)
 		node, guestType, vmid, errMsg := validateGuestPathParams(r)
 		if errMsg != "" {
 			writeError(w, http.StatusBadRequest, errMsg)
@@ -1122,6 +1535,8 @@ func snapshotActionHandler(
 		if readOnly {
 			logger.Info("audit",
 				"action", action,
+				"user", user,
+				"remote_ip", remoteIP,
 				"node", node,
 				"type", guestType,
 				"vmid", vmid,
@@ -1141,6 +1556,8 @@ func snapshotActionHandler(
 			status, safeMsg := mapProxmoxError(err)
 			logger.Info("audit",
 				"action", action,
+				"user", user,
+				"remote_ip", remoteIP,
 				"node", node,
 				"type", guestType,
 				"vmid", vmid,
@@ -1154,6 +1571,8 @@ func snapshotActionHandler(
 
 		logger.Info("audit",
 			"action", action,
+			"user", user,
+			"remote_ip", remoteIP,
 			"node", node,
 			"type", guestType,
 			"vmid", vmid,
@@ -1270,9 +1689,11 @@ func listBackupsHandler(controller ProxmoxController) http.HandlerFunc {
 func createBackupHandler(
 	controller ProxmoxController,
 	readOnly bool,
+	trustProxy bool,
 	logger *slog.Logger,
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		user, remoteIP := auditActor(r, trustProxy)
 		node, guestType, vmid, errMsg := validateGuestPathParams(r)
 		if errMsg != "" {
 			writeError(w, http.StatusBadRequest, errMsg)
@@ -1306,6 +1727,8 @@ func createBackupHandler(
 		if readOnly {
 			logger.Info("audit",
 				"action", "backup_create",
+				"user", user,
+				"remote_ip", remoteIP,
 				"node", node,
 				"type", guestType,
 				"vmid", vmid,
@@ -1331,6 +1754,8 @@ func createBackupHandler(
 			status, safeMsg := mapProxmoxError(err)
 			logger.Info("audit",
 				"action", "backup_create",
+				"user", user,
+				"remote_ip", remoteIP,
 				"node", node,
 				"type", guestType,
 				"vmid", vmid,
@@ -1345,6 +1770,8 @@ func createBackupHandler(
 
 		logger.Info("audit",
 			"action", "backup_create",
+			"user", user,
+			"remote_ip", remoteIP,
 			"node", node,
 			"type", guestType,
 			"vmid", vmid,

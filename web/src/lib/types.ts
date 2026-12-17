@@ -316,3 +316,48 @@ export interface BackupTaskResponse {
   mode: BackupMode;
   compress: BackupCompress;
 }
+
+export interface AuthSession {
+  username: string;
+  csrf_token: string;
+  read_only: boolean;
+  expires_at: string;
+}
+
+export type TLSMode = 'fingerprint' | 'ca_bundle' | 'system_ca' | 'insecure_skip_verify';
+
+export interface SettingsInfo {
+  proxmox_url: string;
+  token_id: string;
+  token_configured: boolean;
+  read_only: boolean;
+  poll_interval_seconds: number;
+  tls_mode: TLSMode;
+  tls_insecure_skip_verify: boolean;
+  tls_fingerprint_set: boolean;
+  tls_ca_cert_set: boolean;
+  version: string;
+  auth_username: string;
+  session_idle_timeout: string;
+  session_max_lifetime: string;
+}
+
+export type ConnectionTestErrorCode =
+  | 'unconfigured'
+  | 'unreachable'
+  | 'tls_error'
+  | 'bad_token'
+  | 'insufficient_permission'
+  | 'upstream_error';
+
+export interface ConnectionTestResult {
+  ok: boolean;
+  latency_ms: number;
+  proxmox_version?: string;
+  proxmox_release?: string;
+  node_count?: number;
+  guest_count?: number;
+  error_code?: ConnectionTestErrorCode;
+  message?: string;
+  hint?: string;
+}

@@ -3080,3 +3080,384 @@ select {
     justify-content: flex-start;
   }
 }
+
+/* M6 Auth, Login & Settings */
+@keyframes m6-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.m6-spinner {
+  display: inline-block;
+  width: 0.9375rem;
+  height: 0.9375rem;
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  border-top-color: currentColor;
+  border-radius: 999px;
+  animation: m6-spin 0.75s linear infinite;
+  flex-shrink: 0;
+}
+
+.m6-spinner-ink {
+  border-color: var(--border);
+  border-top-color: var(--accent-ink);
+}
+
+.m6-checking-shell,
+.m6-login-shell {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1.5rem 1rem;
+  background-color: var(--bg);
+}
+
+.m6-checking-card,
+.m6-login-card {
+  width: min(100%, 420px);
+  background-color: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 1.75rem 1.5rem;
+  display: flex;
+  flex-direction: column;
+  gap: 1.125rem;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.08);
+}
+
+.m6-checking-card {
+  width: min(100%, 360px);
+  gap: 0.875rem;
+}
+
+.m6-checking-title {
+  font-size: 1.25rem;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+}
+
+.m6-checking-status {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.875rem;
+  color: var(--text-muted);
+}
+
+.m6-login-header {
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+}
+
+.m6-login-brand {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+}
+
+.m6-login-emblem {
+  width: 24px;
+  height: 24px;
+}
+
+.m6-login-title {
+  margin: 0;
+  font-size: 1.5rem;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  line-height: 1.2;
+}
+
+.m6-login-subtitle {
+  margin: 0;
+  font-size: 0.9375rem;
+  color: var(--text-muted);
+}
+
+.m6-alert {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.625rem;
+  padding: 0.75rem 0.875rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--err-border);
+  background-color: var(--err-bg);
+  color: var(--err-text);
+}
+
+.m6-alert[data-tone='warn'] {
+  border-color: var(--warn-border);
+  background-color: var(--warn-bg);
+  color: var(--warn-text);
+}
+
+.m6-alert-icon {
+  flex-shrink: 0;
+  margin-top: 0.0625rem;
+}
+
+.m6-alert-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  min-width: 0;
+}
+
+.m6-alert-text {
+  margin: 0;
+  font-size: 0.875rem;
+  font-weight: 600;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.m6-alert-meta {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.m6-login-form {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.m6-password-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.m6-password-input {
+  padding-right: 3.125rem;
+}
+
+.m6-password-toggle {
+  position: absolute;
+  right: 0.125rem;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  border: none;
+  border-radius: calc(var(--radius-sm) - 2px);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.m6-password-toggle:hover:not(:disabled) {
+  color: var(--text);
+  background-color: var(--surface-subtle);
+}
+
+.m6-password-toggle:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.m6-login-submit {
+  width: 100%;
+  margin-top: 0.25rem;
+}
+
+.m6-header-btn[aria-pressed='true'] {
+  border-color: var(--accent-ink);
+  background-color: var(--accent-soft);
+  color: var(--accent-soft-text);
+}
+
+/* Settings View */
+.m6-settings-page {
+  display: flex;
+  flex-direction: column;
+  gap: 1.25rem;
+}
+
+.m6-settings-header {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.5rem;
+  background-color: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0.875rem 1.125rem 1rem;
+}
+
+.m6-settings-title-row {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+}
+
+.m6-settings-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+  align-items: start;
+}
+
+.m6-settings-card-wide {
+  grid-column: 1 / -1;
+}
+
+.m6-card-head-wrap {
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem 1rem;
+}
+
+.m6-warning-copy {
+  margin: 0;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.m6-warning-copy code {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+}
+
+.m6-diag-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+  padding: 0.875rem 1rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background-color: var(--surface-subtle);
+}
+
+.m6-diag-panel[data-state='ok'] {
+  border-color: var(--ok-border);
+  background-color: var(--ok-bg);
+}
+
+.m6-diag-panel[data-state='err'] {
+  border-color: var(--err-border);
+  background-color: var(--err-bg);
+  color: var(--err-text);
+}
+
+.m6-diag-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.m6-diag-title {
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.m6-diag-latency {
+  color: var(--text-muted);
+}
+
+.m6-diag-metrics {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.625rem 1rem;
+}
+
+.m6-diag-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  min-width: 0;
+}
+
+.m6-diag-metric dt {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.02em;
+}
+
+.m6-diag-metric dd {
+  margin: 0;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.m6-diag-msg {
+  margin: 0;
+  font-size: 0.875rem;
+  font-weight: 600;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.m6-diag-hint {
+  margin: 0;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.m6-appearance-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.m6-account-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  padding-top: 0.25rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .m6-spinner {
+    animation: none;
+  }
+}
+
+@media (max-width: 860px) {
+  .m6-settings-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 640px) {
+  .m6-diag-metrics {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 480px) {
+  .m6-login-card {
+    padding: 1.375rem 1rem;
+  }
+
+  .m6-settings-card .spec-dl-row {
+    flex-wrap: wrap;
+  }
+
+  .m6-settings-card .spec-dl-row dd {
+    text-align: left;
+  }
+}
